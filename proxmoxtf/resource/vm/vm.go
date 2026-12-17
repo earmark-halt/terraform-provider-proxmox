@@ -220,6 +220,8 @@ const (
 	mkEFIDiskDatastoreID                = "datastore_id"
 	mkEFIDiskFileFormat                 = "file_format"
 	mkEFIDiskType                       = "type"
+	mkEFIDiskImportFrom                 = "import_from"
+	mkEFIDiskMSCert                     = "ms_cert"
 	mkEFIDiskPreEnrolledKeys            = "pre_enrolled_keys"
 	mkTPMState                          = "tpm_state"
 	mkTPMStateDatastoreID               = "datastore_id"
@@ -788,6 +790,25 @@ func VM() *schema.Resource {
 							"2m",
 							"4m",
 						}, true)),
+					},
+					mkEFIDiskImportFrom: {
+						Type:        schema.TypeString,
+						Description: "Source volume ID or absolute node path of a prepared EFI variable store for a new VM",
+						Optional:    true,
+						WriteOnly:   true,
+						ValidateDiagFunc: validation.ToDiagFunc(validation.StringMatch(
+							regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*:|/)[^,=[:space:]]+$`),
+							"expected a volume ID or an absolute node path without commas, equals signs or whitespace",
+						)),
+					},
+					mkEFIDiskMSCert: {
+						Type:        schema.TypeString,
+						Description: "Microsoft UEFI certificate marker for a new EFI disk",
+						Optional:    true,
+						Computed:    true,
+						ValidateDiagFunc: validation.ToDiagFunc(validation.StringInSlice([]string{
+							"2011", "2023", "2023w", "2023k",
+						}, false)),
 					},
 					mkEFIDiskPreEnrolledKeys: {
 						Type: schema.TypeBool,
@@ -1798,6 +1819,7 @@ func VM() *schema.Resource {
 				},
 			),
 			forceNewOnTPMVersionChange,
+			efiInitializationDiff,
 			forceNewOnEFIDiskTypeChange,
 		),
 		Importer: &schema.ResourceImporter{
@@ -3135,26 +3157,10 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 
 	description := d.Get(mkDescription).(string)
 
-	var efiDisk *vms.CustomEFIDisk
-
-	efiDiskBlock := d.Get(mkEFIDisk).([]any)
-	if len(efiDiskBlock) > 0 && efiDiskBlock[0] != nil {
-		block := efiDiskBlock[0].(map[string]any)
-
-		datastoreID, _ := block[mkEFIDiskDatastoreID].(string)
-		fileFormat, _ := block[mkEFIDiskFileFormat].(string)
-		efiType, _ := block[mkEFIDiskType].(string)
-		preEnrolledKeys := types.CustomBool(block[mkEFIDiskPreEnrolledKeys].(bool))
-
-		if fileFormat == "" {
-			fileFormat = dvEFIDiskFileFormat
-		}
-
-		efiDisk = &vms.CustomEFIDisk{
-			Type:            &efiType,
-			FileVolume:      fmt.Sprintf("%s:1", datastoreID),
-			Format:          &fileFormat,
-			PreEnrolledKeys: &preEnrolledKeys,
+	efiDisk := vmGetEfiDisk(d, nil)
+	if efiDisk != nil {
+		if err := initializeEFIDisk(efiDisk, d.GetRawConfig()); err != nil {
+			return diag.FromErr(err)
 		}
 	}
 
@@ -4848,6 +4854,10 @@ func vmReadCustom(
 			efiDisk[mkEFIDiskPreEnrolledKeys] = *vmConfig.EFIDisk.PreEnrolledKeys
 		} else {
 			efiDisk[mkEFIDiskPreEnrolledKeys] = false
+		}
+
+		if vmConfig.EFIDisk.MSCert != nil {
+			efiDisk[mkEFIDiskMSCert] = *vmConfig.EFIDisk.MSCert
 		}
 
 		currentEfiDisk := d.Get(mkEFIDisk).([]any)
