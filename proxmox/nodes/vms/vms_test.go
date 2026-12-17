@@ -51,9 +51,15 @@ func TestCreateVMRetry(t *testing.T) {
 			wantPosts: 1,
 		},
 		{
-			// the first create may have gone through, so "already exists" on the retry counts as done
-			name:      "proxy timeout is retried",
+			name:      "proxy timeout does not establish ownership",
 			responses: []response{{596, ""}, alreadyExists},
+			wantErr:   "HTTP 596",
+			wantPosts: 1,
+		},
+		{
+			name:      "lock timeout followed by an occupied ID still fails",
+			responses: []response{{http.StatusInternalServerError, "can't lock file - got timeout"}, alreadyExists},
+			wantErr:   "already exists",
 			wantPosts: 2,
 		},
 	}

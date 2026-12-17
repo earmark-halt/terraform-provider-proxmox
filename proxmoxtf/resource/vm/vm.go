@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/customdiff"
@@ -261,6 +262,7 @@ const (
 	mkInitializationMetaDataFileID      = "meta_data_file_id"
 
 	mkKeyboardLayout      = "keyboard_layout"
+	mkKVM                 = "kvm"
 	mkKVMArguments        = "kvm_arguments"
 	mkMachine             = "machine"
 	mkMemory              = "memory"
@@ -500,6 +502,12 @@ func VM() *schema.Resource {
 			},
 			MaxItems: 1,
 			MinItems: 0,
+		},
+		mkKVM: {
+			Type:        schema.TypeBool,
+			Optional:    true,
+			Computed:    true,
+			Description: "Whether to enable KVM hardware virtualization",
 		},
 		mkKVMArguments: {
 			Type:        schema.TypeString,
@@ -1957,6 +1965,20 @@ func forceNewOnEFIDiskTypeChange(ctx context.Context, d *schema.ResourceDiff, _ 
 	return nil
 }
 
+// Omission must preserve the host default or the template's setting, including false.
+func configuredKVM(raw cty.Value) *types.CustomBool {
+	if raw.IsNull() || !raw.IsKnown() {
+		return nil
+	}
+
+	value, _ := raw.GetAttr(mkKVM).Unmark()
+	if value.IsNull() || !value.IsKnown() {
+		return nil
+	}
+
+	return types.CustomBool(value.True()).Pointer()
+}
+
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	clone := d.Get(mkClone).([]any)
 
@@ -2584,6 +2606,8 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			NoKeySharing: &amdsevNoKeySharing,
 		}
 	}
+
+	updateBody.KVMEnabled = configuredKVM(d.GetRawConfig())
 
 	if kvmArguments != dvKVMArguments {
 		updateBody.KVMArguments = &kvmArguments
@@ -3410,6 +3434,8 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		tagsString := vmGetTagsString(d)
 		createBody.Tags = &tagsString
 	}
+
+	createBody.KVMEnabled = configuredKVM(d.GetRawConfig())
 
 	if kvmArguments != "" {
 		createBody.KVMArguments = &kvmArguments
@@ -5686,6 +5712,9 @@ func vmReadPrimitiveValues(
 		diags = append(diags, diag.FromErr(err)...)
 	}
 
+	// PVE defaults to hardware virtualization when kvm is absent.
+	diags = append(diags, diag.FromErr(d.Set(mkKVM, vmConfig.KVMEnabled == nil || bool(*vmConfig.KVMEnabled)))...)
+
 	currentKVMArguments := d.Get(mkKVMArguments).(string)
 
 	if len(clone) == 0 || currentKVMArguments != dvKVMArguments {
@@ -6249,6 +6278,11 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	if d.HasChange(mkACPI) {
 		acpi := types.CustomBool(d.Get(mkACPI).(bool))
 		updateBody.ACPI = &acpi
+		rebootRequired = true
+	}
+
+	if d.HasChange(mkKVM) {
+		updateBody.KVMEnabled = configuredKVM(d.GetRawConfig())
 		rebootRequired = true
 	}
 
@@ -7656,10 +7690,10 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		return diags
 	}
 
-	// Wait for the state to become unavailable as that clearly indicates the destruction of the VM.
+	// A broken connection or missing permission does not prove deletion.
 	err = vmAPI.WaitForVMStatus(ctx, "")
-	if err == nil {
-		return diag.Errorf("failed to delete VM \"%d\"", vmID)
+	if !errors.Is(err, api.ErrResourceDoesNotExist) {
+		return diag.Errorf("could not confirm deletion of VM %d: %v", vmID, err)
 	}
 
 	d.SetId("")
