@@ -8,6 +8,7 @@ package vms
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -17,6 +18,9 @@ import (
 
 // CustomEFIDisk handles QEMU EFI disk parameters.
 type CustomEFIDisk struct {
+	// ImportFrom is consumed by PVE at allocation time and never returned by GET.
+	ImportFrom      *string           `json:"-"                           url:"-"`
+	MSCert          *string           `json:"ms-cert,omitempty"           url:"ms-cert,omitempty"`
 	FileVolume      string            `json:"file"                        url:"file"`
 	Format          *string           `json:"format,omitempty"            url:"format,omitempty"`
 	Type            *string           `json:"efitype,omitempty"           url:"efitype,omitempty"`
@@ -45,6 +49,26 @@ func (r *CustomEFIDisk) EncodeValues(key string, v *url.Values) error {
 		}
 	}
 
+	if r.MSCert != nil {
+		if *r.MSCert == "" || strings.ContainsAny(*r.MSCert, ",= \t\n\r") {
+			return errors.New("invalid EFI certificate profile")
+		}
+
+		values = append(values, "ms-cert="+*r.MSCert)
+	}
+
+	if r.ImportFrom != nil {
+		if !strings.HasSuffix(r.FileVolume, ":0") || r.Type == nil || r.PreEnrolledKeys == nil {
+			return errors.New("EFI import requires storage:0, efitype and pre-enrolled-keys")
+		}
+
+		if *r.ImportFrom == "" || strings.ContainsAny(*r.ImportFrom, ",= \t\n\r") {
+			return errors.New("invalid EFI import source")
+		}
+
+		values = append(values, "import-from="+*r.ImportFrom)
+	}
+
 	v.Add(key, strings.Join(values, ","))
 
 	return nil
@@ -58,6 +82,7 @@ func (r *CustomEFIDisk) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("failed to unmarshal CustomEFIDisk: %w", err)
 	}
 
+	*r = CustomEFIDisk{}
 	pairs := strings.Split(s, ",")
 
 	for i, p := range pairs {
@@ -76,6 +101,8 @@ func (r *CustomEFIDisk) UnmarshalJSON(b []byte) error {
 			case "efitype":
 				t := strings.ToLower(v[1])
 				r.Type = &t
+			case "ms-cert":
+				r.MSCert = &v[1]
 			case "pre-enrolled-keys":
 				r.PreEnrolledKeys = types.CustomBool(v[1] == "1").Pointer()
 			}

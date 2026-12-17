@@ -329,6 +329,15 @@ output "ubuntu_vm_public_key" {
         recommended, and required for Secure Boot. For backwards compatibility
         use `2m`. Ignored for VMs with cpu.architecture=`aarch64` (defaults
         to `2m`).
+    - `import_from` (Optional, write-only) A Proxmox volume ID or absolute path
+        **on the node** to a prepared EFI variable store. Used once when creating
+        a VM. Changing this value never reseeds an existing disk. Requires a
+        client with write-only argument support and a PVE version that accepts
+        `import-from` for `efidisk0`. See [Prepared EFI variables](#prepared-efi-variables).
+    - `ms_cert` (Optional) Proxmox's Microsoft UEFI certificate marker
+        (`2011`, `2023`, `2023w` or `2023k`, subject to host support).
+        This is metadata. Verify actual enrollment separately. Omit to accept
+        the host's value.
     - `pre_enrolled_keys` (Optional) Use an EFI vars template with
         distribution-specific and Microsoft Standard keys enrolled, if used with
         EFI type=`4m`. For VMs with cpu.architecture=`aarch64` this requires
@@ -932,6 +941,38 @@ resource "proxmox_virtual_environment_vm" "uefi_vm" {
 available there. The provider still defaults `bios` to `seabios`, so set
 `bios = "ovmf"` explicitly together with `cpu.architecture = "aarch64"`.
 `efi_disk.type` is ignored on `aarch64`.
+
+### Prepared EFI variables
+
+Use a compatible raw variable store with public certificates only. Choose the
+matching firmware size, enrollment flag and certificate marker. Proxmox must
+be able to read the source. Absolute paths may require elevated privileges.
+Never put private keys in the image or configuration.
+
+```hcl
+resource "proxmox_virtual_environment_vm" "prepared" {
+  node_name = "pve"
+  started   = false
+  on_boot   = false
+  machine   = "q35"
+  bios      = "ovmf"
+
+  efi_disk {
+    datastore_id      = "local-lvm"
+    file_format       = "raw"
+    type              = "4m"
+    pre_enrolled_keys = true
+    import_from       = "local:import/vars.raw"
+    ms_cert           = "2023k"
+  }
+}
+```
+
+The initialization options are unavailable for clones. Import reads the
+existing disk's metadata. Guest changes to PK, KEK and db survive refresh and
+ordinary VM updates. Rotate keys in the guest. Changing the certificate marker
+in place is rejected. Creating a replacement VM consumes the configured source
+again, so check it before approving a replacement.
 
 ## Pool Management
 
