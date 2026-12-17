@@ -183,9 +183,8 @@ output "ubuntu_vm_public_key" {
     - `datastore_id` - (Optional) The identifier for the target datastore.
     - `node_name` - (Optional) The name of the source node (leave blank, if
         equal to the `node_name` argument).
-    - `retries` - (Optional) Number of retries in Proxmox for clone vm.
-        Sometimes Proxmox errors with timeout when creating multiple clones at
-        once.
+    - `retries` - (Optional) Number of attempts when Proxmox times out
+        acquiring a lock before cloning.
     - `vm_id` - (Required) The identifier for the source VM.
     - `full` - (Optional) Full or linked clone (defaults to `true`).
 - `cpu` - (Optional) The CPU configuration.
@@ -746,6 +745,22 @@ manually remove the VM from HA before changing `node_name`, then re-add after
 apply.
 
 ## Important Notes
+
+### Interrupted VM operations
+
+After a lost create or clone response, check the original Proxmox task and the
+VM's configuration before retrying. An occupied VM ID alone cannot establish
+ownership. If creation succeeded and the VM belongs to this configuration,
+import it and review the plan. A missing response never authorizes cleanup.
+Only a timeout acquiring a lock is retried automatically for create, clone and
+delete operations.
+
+```hcl
+import {
+  to = proxmox_virtual_environment_vm.example
+  id = "pve/123"
+}
+```
 
 ### `local-lvm` Datastore
 

@@ -7754,10 +7754,10 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		return diags
 	}
 
-	// Wait for the state to become unavailable as that clearly indicates the destruction of the VM.
+	// A broken connection or missing permission does not prove deletion.
 	err = vmAPI.WaitForVMStatus(ctx, "")
-	if err == nil {
-		return diag.Errorf("failed to delete VM \"%d\"", vmID)
+	if !errors.Is(err, api.ErrResourceDoesNotExist) {
+		return diag.Errorf("could not confirm deletion of VM %d: %v", vmID, err)
 	}
 
 	d.SetId("")

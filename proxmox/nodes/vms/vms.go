@@ -36,8 +36,7 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) 
 	op := retry.NewTaskOperation("VM clone",
 		retry.WithAttempts(uint(retries)),
 		retry.WithBaseDelay(10*time.Second),
-		retry.WithRetryIf(retry.IsTransientAPIError),
-		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
+		retry.WithRetryIf(retry.IsLockTimeout),
 	)
 
 	return c.Tasks().DoTask(ctx, op,
@@ -54,7 +53,7 @@ func (c *Client) CloneVMAsync(ctx context.Context, d *CloneRequestBody) (*string
 		return nil, fmt.Errorf("error cloning VM: %w", err)
 	}
 
-	if resBody.Data == nil {
+	if resBody.Data == nil || *resBody.Data == "" {
 		return nil, api.ErrNoDataObjectInResponse
 	}
 
@@ -79,22 +78,17 @@ func (c *Client) ConvertToTemplate(ctx context.Context) tasks.TaskResult {
 
 // CreateVM creates a virtual machine.
 func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody) tasks.TaskResult {
-	op := retry.NewTaskOperation("VM create",
-		// PVE writes the new VM's config with "lock: create" before it forks the worker and keeps it when the fork
-		// fails, so a retry would only find that config and take "already exists" for success.
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsTransientAPIError(err) && !retry.IsNoWorkerUPID(err)
-		}),
-		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
-	)
+	// A proxy timeout can hide a successful POST. An occupied ID does not
+	// establish ownership. Retry only if the lock was never acquired.
+	op := retry.NewTaskOperation("VM create", retry.WithRetryIf(retry.IsLockTimeout))
 
 	res := c.Tasks().DoTask(ctx, op,
 		func() (*string, error) { return c.CreateVMAsync(ctx, d) },
 	)
 	if retry.IsNoWorkerUPID(res.Err()) {
 		return tasks.TaskFailed(fmt.Errorf(
-			"%w\nPVE left VM %d with a locked, empty config; to remove it, run as root on the node: qm unlock %d && qm destroy %d",
-			res.Err(), d.VMID, d.VMID, d.VMID,
+			"%w\nPVE may have left a locked config for VM %d. Check the task history and verify ownership before taking action",
+			res.Err(), d.VMID,
 		))
 	}
 
@@ -110,7 +104,7 @@ func (c *Client) CreateVMAsync(ctx context.Context, d *CreateRequestBody) (*stri
 		return nil, fmt.Errorf("error creating VM: %w", err)
 	}
 
-	if resBody.TaskID == nil {
+	if resBody.TaskID == nil || *resBody.TaskID == "" {
 		return nil, api.ErrNoDataObjectInResponse
 	}
 
@@ -129,11 +123,8 @@ func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDi
 		destroyUnreferencedDisksValue = 1
 	}
 
-	op := retry.NewTaskOperation("VM delete",
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsTransientAPIError(err) && !errors.Is(err, api.ErrResourceDoesNotExist)
-		}),
-	)
+	// Never redispatch a DELETE against a potentially reused ID after a lost response.
+	op := retry.NewTaskOperation("VM delete", retry.WithRetryIf(retry.IsLockTimeout))
 
 	return c.Tasks().DoTask(ctx, op, func() (*string, error) {
 		resBody := &DeleteResponseBody{}
@@ -144,7 +135,7 @@ func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDi
 			return nil, fmt.Errorf("error deleting VM: %w", err)
 		}
 
-		if resBody.TaskID == nil {
+		if resBody.TaskID == nil || *resBody.TaskID == "" {
 			return nil, api.ErrNoDataObjectInResponse
 		}
 
