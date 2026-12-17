@@ -450,6 +450,8 @@ output "ubuntu_vm_public_key" {
     - `sl` - Slovenian.
     - `sv` - Swedish.
     - `tr` - Turkish.
+- `kvm` - (Optional) Enable KVM hardware virtualization. Omit to use the
+    Proxmox default or preserve the existing VM or template setting.
 - `kvm_arguments` - (Optional) Arbitrary arguments passed to kvm.
 - `machine` - (Optional) The VM machine type (defaults to `pc`).
     - `pc` - Standard PC (i440FX + PIIX, 1996).
@@ -745,6 +747,21 @@ manually remove the VM from HA before changing `node_name`, then re-add after
 apply.
 
 ## Important Notes
+
+### Controlled first start
+
+Set both power flags explicitly. Inspect the stopped VM and its pending changes
+before changing `started` to `true` in a subsequent apply. The host must support
+hardware virtualization.
+
+```hcl
+resource "proxmox_virtual_environment_vm" "staged" {
+  node_name = "pve"
+  kvm       = true
+  started   = false
+  on_boot   = false
+}
+```
 
 ### Interrupted VM operations
 
