@@ -671,6 +671,9 @@ target before either operation. With older state, save the refresh using
 `apply -refresh-only` before updating or deleting a VM. A generation ID does not
 prove ownership and cannot detect reuse when the ID is disabled or copied.
 
+Changing only `started` does not submit a configuration update to rewrite
+the guest name. The provider sends a name change when it is part of the plan.
+
 If a previously managed EFI disk or TPM disappears from the VM configuration,
 refresh and update fail. Recover the original volume and check its contents.
 The presence of a device in the configuration cannot establish that its

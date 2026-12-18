@@ -6383,12 +6383,15 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		rebootRequired = true
 	}
 
-	name := d.Get(mkName).(string)
-
-	if name == "" {
-		del = append(del, "name")
-	} else {
-		updateBody.Name = &name
+	// Power-only changes must not issue a config POST after the caller
+	// checked the stopped VM. Never overwrite a name absent from the diff.
+	if d.HasChange(mkName) {
+		name := d.Get(mkName).(string)
+		if name == "" {
+			del = append(del, "name")
+		} else {
+			updateBody.Name = &name
+		}
 	}
 
 	if d.HasChange(mkProtection) {

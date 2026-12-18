@@ -13,6 +13,7 @@ package test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,4 +101,62 @@ func TestAccResourceVMTaskReceipts(t *testing.T) {
 			require.Len(t, ids, 1)
 		})
 	}
+}
+
+// A power transition used to send the unchanged name via a config POST
+// immediately before the power request. Only a real rename needs that POST.
+func TestAccResourceVMPowerOnlyDispatch(t *testing.T) {
+	te := InitEnvironment(t)
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	t.Setenv("PROXMOX_VE_TASK_DIR", dir)
+
+	const addr = "proxmox_virtual_environment_vm.test"
+
+	config := func(name string, started bool) string {
+		return te.RenderConfig(fmt.Sprintf(`
+        resource "proxmox_virtual_environment_vm" "test" {
+          node_name           = "{{.NodeName}}"
+          name                = %q
+          on_boot             = false
+          started             = %t
+          timeout_shutdown_vm = 10
+        }
+      `, name, started))
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: te.AccProviders,
+		Steps: []resource.TestStep{
+			{Config: config("test-power", false)},
+			{Config: config("test-power", true), Check: resource.TestCheckResourceAttr(addr, "started", "true")},
+			{Config: config("test-power", false), Check: resource.TestCheckResourceAttr(addr, "started", "false")},
+			{Config: config("test-renamed", false), Check: resource.TestCheckResourceAttr(addr, "name", "test-renamed")},
+			{Config: config("test-renamed", false), PlanOnly: true},
+		},
+	})
+
+	paths, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	require.NoError(t, err)
+
+	operations := map[string]int{}
+
+	for _, path := range paths {
+		var record struct {
+			Operation string `json:"operation"`
+		}
+
+		body, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+		require.Len(t, lines, 2)
+		require.NoError(t, json.Unmarshal([]byte(lines[1]), &record))
+
+		operations[record.Operation]++
+	}
+
+	require.Equal(t, 1, operations["start"])
+	require.Equal(t, 1, operations["shutdown"])
+	require.Equal(t, 1, operations["update"])
 }
