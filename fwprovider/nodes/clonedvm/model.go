@@ -20,6 +20,7 @@ import (
 
 // Model represents the cloned VM resource.
 type Model struct {
+	VMGenerationID                   types.String            `tfsdk:"vm_generation_id"`
 	ID                               types.Int64             `tfsdk:"id"`
 	NodeName                         types.String            `tfsdk:"node_name"`
 	Name                             types.String            `tfsdk:"name"`

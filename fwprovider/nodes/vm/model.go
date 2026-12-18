@@ -31,6 +31,7 @@ import (
 // Note: for computed fields / blocks we have to use an Object type (or an alias),
 // or a custom type in order to hold an unknown value.
 type Model struct {
+	VMGenerationID                   types.String    `tfsdk:"vm_generation_id"`
 	Description                      types.String    `tfsdk:"description"`
 	CDROM                            cdrom.Value     `tfsdk:"cdrom"`
 	CPU                              cpu.Value       `tfsdk:"cpu"`
@@ -120,7 +121,7 @@ func read(ctx context.Context, client proxmox.Client, model *Model, diags *diag.
 	// Retrieve the entire configuration in order to compare it to the state.
 	config, err := vmAPI.GetVM(ctx)
 	if err != nil {
-		if errors.Is(err, api.ErrResourceDoesNotExist) {
+		if vmAPI.IsAbsent(err) {
 			tflog.Info(ctx, "VM does not exist, removing from the state", map[string]any{
 				"vm_id": vmAPI.VMID,
 			})
@@ -130,6 +131,13 @@ func read(ctx context.Context, client proxmox.Client, model *Model, diags *diag.
 
 		return false
 	}
+
+	if err := config.CheckGeneration(model.VMGenerationID.ValueString()); err != nil {
+		diags.AddError("VM Generation Changed", err.Error())
+		return false
+	}
+
+	model.VMGenerationID = types.StringPointerValue(config.VMGenerationID)
 
 	status, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {

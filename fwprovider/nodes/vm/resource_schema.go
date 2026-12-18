@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/bpg/terraform-provider-proxmox/fwprovider/migration"
@@ -46,6 +47,11 @@ func (r *Resource) Schema(
 			"description": schema.StringAttribute{
 				Description: "The description of the VM.",
 				Optional:    true,
+			},
+			"vm_generation_id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Description:   "The VM generation ID last verified on the node. A different generation requires an ownership check.",
 			},
 			"id": schema.Int64Attribute{
 				Computed: true,

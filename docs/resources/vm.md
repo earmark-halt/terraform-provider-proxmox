@@ -45,6 +45,10 @@ The attributes are also marked as optional to allow the practitioner to set (or 
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `vga` (Attributes) Configure the VGA Hardware. If you want to use high resolution modes (>= 1280x1024x16) you may need to increase the vga memory option. Since QEMU 2.9 the default VGA display type is `std` for all OS types besides some Windows versions (XP and older) which use `cirrus`. The `qxl` option enables the SPICE display server. For win* OS you can select how many independent displays you want, Linux guests can add displays themself. You can also run without any graphic card, using a serial device as terminal. See the [Proxmox documentation](https://pve.proxmox.com/pve-docs/pve-admin-guide.html#qm_virtual_machines_settings) section 10.2.8 for more information and available configuration parameters. (see [below for nested schema](#nestedatt--vga))
 
+### Read-Only
+
+- `vm_generation_id` (String) The VM generation ID last verified on the node. A different generation requires an ownership check.
+
 <a id="nestedatt--cdrom"></a>
 ### Nested Schema for `cdrom`
 

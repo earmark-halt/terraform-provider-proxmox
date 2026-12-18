@@ -306,7 +306,7 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 	vmAPI := r.client.Node(plan.NodeName.ValueString()).VM(int(plan.ID.ValueInt64()))
 
 	// Read current VM config to get existing disk file paths before updating
-	currentConfig, err := vmAPI.GetVM(ctx)
+	currentConfig, err := vmAPI.GetVMForWrite(ctx, state.VMGenerationID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to get VM config", err.Error())
 		return
@@ -381,37 +381,39 @@ func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 
 	vmAPI := r.client.Node(state.NodeName.ValueString()).VM(int(state.ID.ValueInt64()))
 
-	status, err := vmAPI.GetVMStatus(ctx)
-	if err != nil {
-		if errors.Is(err, api.ErrResourceDoesNotExist) {
+	generation := state.VMGenerationID.ValueString()
+	if _, err := vmAPI.GetVMForWrite(ctx, generation); err != nil {
+		if vmAPI.IsAbsent(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
 
-		resp.Diagnostics.AddError("Failed to get VM status", err.Error())
+		resp.Diagnostics.AddError("Unable to Verify VM Before Deletion", err.Error())
 
 		return
 	}
 
-	if status != nil && status.Status != "stopped" {
-		// Stop/shutdown failures during delete are non-fatal — reported as warnings.
+	status, err := vmAPI.GetVMStatus(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to Read VM Status", err.Error())
+		return
+	}
+
+	if status.Status != "stopped" {
+		var stop tasks.TaskResult
 		if state.StopOnDestroy.ValueBool() {
-			vmStop(ctx, vmAPI).AddDiagsAsWarnings(&resp.Diagnostics, "VM stop/shutdown")
+			stop = vmStop(ctx, vmAPI)
 		} else {
-			vmShutdown(ctx, vmAPI).AddDiagsAsWarnings(&resp.Diagnostics, "VM stop/shutdown")
+			stop = vmShutdown(ctx, vmAPI)
+		}
+
+		if stop.AddDiags(&resp.Diagnostics, "Unable to Stop VM Before Deletion") {
+			return
 		}
 	}
 
-	deleteResult := vmAPI.DeleteVM(ctx, state.PurgeOnDestroy.ValueBool(), state.DeleteUnreferencedDisksOnDestroy.ValueBool())
-	if deleteResult.Err() != nil && !errors.Is(deleteResult.Err(), api.ErrResourceDoesNotExist) {
-		resp.Diagnostics.AddError("Unable to Delete VM", deleteResult.Err().Error())
-	}
-
-	for _, w := range deleteResult.Warnings() {
-		resp.Diagnostics.AddWarning("VM delete", w)
-	}
-
-	if resp.Diagnostics.HasError() {
+	result := vmAPI.DeleteStoppedVM(ctx, generation, state.PurgeOnDestroy.ValueBool(), state.DeleteUnreferencedDisksOnDestroy.ValueBool())
+	if result.AddDiags(&resp.Diagnostics, "VM deletion") {
 		return
 	}
 
@@ -844,7 +846,7 @@ func applyDisks(
 func read(ctx context.Context, vmAPI *vms.Client, model *Model, diags *diag.Diagnostics) bool {
 	vmConfig, err := vmAPI.GetVM(ctx)
 	if err != nil {
-		if errors.Is(err, api.ErrResourceDoesNotExist) {
+		if vmAPI.IsAbsent(err) {
 			tflog.Info(ctx, "VM does not exist, removing from state", map[string]any{
 				"vm_id": vmAPI.VMID,
 			})
@@ -854,6 +856,13 @@ func read(ctx context.Context, vmAPI *vms.Client, model *Model, diags *diag.Diag
 
 		return false
 	}
+
+	if err := vmConfig.CheckGeneration(model.VMGenerationID.ValueString()); err != nil {
+		diags.AddError("VM Generation Changed", err.Error())
+		return false
+	}
+
+	model.VMGenerationID = types.StringPointerValue(vmConfig.VMGenerationID)
 
 	status, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {

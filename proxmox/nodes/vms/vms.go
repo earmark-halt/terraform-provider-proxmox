@@ -263,6 +263,10 @@ func (c *Client) GetVMStatus(ctx context.Context) (*GetStatusResponseData, error
 		return nil, api.ErrNoDataObjectInResponse
 	}
 
+	if resBody.Data.VMID == nil || *resBody.Data.VMID != c.VMID {
+		return nil, fmt.Errorf("unexpected or missing VM ID in status for VM %d", c.VMID)
+	}
+
 	return resBody.Data, nil
 }
 

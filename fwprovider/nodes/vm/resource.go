@@ -8,7 +8,6 @@ package vm
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -28,7 +27,6 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/fwprovider/nodes/vm/rng"
 	"github.com/bpg/terraform-provider-proxmox/fwprovider/nodes/vm/vga"
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
-	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
@@ -240,6 +238,10 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 
 	r.update(ctx, plan, state, &resp.Diagnostics)
 
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// read back the VM from the PVE API to populate computed fields
 	exists := read(ctx, r.client, &plan, &resp.Diagnostics)
 	if !exists {
@@ -260,6 +262,11 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 // update updates the VM with the new configuration.
 func (r *Resource) update(ctx context.Context, plan, state Model, diags *diag.Diagnostics) {
 	vmAPI := r.client.Node(plan.NodeName.ValueString()).VM(int(plan.ID.ValueInt64()))
+
+	if _, err := vmAPI.GetVMForWrite(ctx, state.VMGenerationID.ValueString()); err != nil {
+		diags.AddError("Unable to Verify VM Before Update", err.Error())
+		return
+	}
 
 	updateBody := &vms.UpdateRequestBody{}
 
@@ -348,37 +355,39 @@ func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 	vmAPI := r.client.Node(state.NodeName.ValueString()).VM(int(state.ID.ValueInt64()))
 
 	// Stop or shut down the virtual machine before deleting it.
-	status, err := vmAPI.GetVMStatus(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Unable to Read VM %d Status", state.ID.ValueInt64()), err.Error())
+	generation := state.VMGenerationID.ValueString()
+	if _, err := vmAPI.GetVMForWrite(ctx, generation); err != nil {
+		if vmAPI.IsAbsent(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+
+		resp.Diagnostics.AddError("Unable to Verify VM Before Deletion", err.Error())
+
+		return
 	}
 
-	if resp.Diagnostics.HasError() || status == nil {
+	status, err := vmAPI.GetVMStatus(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to Read VM Status", err.Error())
 		return
 	}
 
 	if status.Status != "stopped" {
-		// Stop/shutdown failures during delete are non-fatal — reported as warnings.
+		var stop tasks.TaskResult
 		if state.StopOnDestroy.ValueBool() {
-			vmStop(ctx, vmAPI).AddDiagsAsWarnings(&resp.Diagnostics, fmt.Sprintf("Unable to Stop VM %d", state.ID.ValueInt64()))
+			stop = vmStop(ctx, vmAPI)
 		} else {
-			vmShutdown(ctx, vmAPI).AddDiagsAsWarnings(&resp.Diagnostics, fmt.Sprintf("Unable to Shutdown VM %d", state.ID.ValueInt64()))
+			stop = vmShutdown(ctx, vmAPI)
+		}
+
+		if stop.AddDiags(&resp.Diagnostics, "Unable to Stop VM Before Deletion") {
+			return
 		}
 	}
 
-	purge := state.PurgeOnDestroy.ValueBool()
-	deleteUnreferencedDisks := state.DeleteUnreferencedDisksOnDestroy.ValueBool()
-
-	result := vmAPI.DeleteVM(ctx, purge, deleteUnreferencedDisks)
-	if result.Err() != nil && !errors.Is(result.Err(), api.ErrResourceDoesNotExist) {
-		resp.Diagnostics.AddError(fmt.Sprintf("Unable to Delete VM %d", state.ID.ValueInt64()), result.Err().Error())
-	}
-
-	for _, w := range result.Warnings() {
-		resp.Diagnostics.AddWarning(fmt.Sprintf("Unable to Delete VM %d", state.ID.ValueInt64()), w)
-	}
-
-	if resp.Diagnostics.HasError() {
+	result := vmAPI.DeleteStoppedVM(ctx, generation, state.PurgeOnDestroy.ValueBool(), state.DeleteUnreferencedDisksOnDestroy.ValueBool())
+	if result.AddDiags(&resp.Diagnostics, "VM deletion") {
 		return
 	}
 

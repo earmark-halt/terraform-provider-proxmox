@@ -661,6 +661,15 @@ output "ubuntu_vm_public_key" {
     to the network device configuration, if the agent is disabled
 - `network_interface_names` - The network interface names published by the QEMU
     agent (empty list when `agent.enabled` is `false`)
+- `vm_generation_id` - The VM generation ID last observed on the node, if
+    available. A mismatch stops refresh, update and deletion. A restore or
+    rollback can legitimately change it. Check the identity of the VM and
+    reconcile the binding before importing it again.
+
+Import and the first refresh of older state establish this value. Verify the
+target before either operation. With older state, save the refresh using
+`apply -refresh-only` before updating or deleting a VM. A generation ID does not
+prove ownership and cannot detect reuse when the ID is disabled or copied.
 
 ## Qemu guest agent
 

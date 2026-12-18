@@ -317,6 +317,7 @@ const (
 	mkVGAClipboard                     = "clipboard"
 	mkVGAMemory                        = "memory"
 	mkVGAType                          = "type"
+	mkGenerationID                     = "vm_generation_id"
 	mkVMID                             = "vm_id"
 	mkSCSIHardware                     = "scsi_hardware"
 	mkHookScriptFileID                 = "hook_script_file_id"
@@ -1695,6 +1696,11 @@ func VM() *schema.Resource {
 			MaxItems: maxResourceVirtualEnvironmentVirtiofsShares,
 			MinItems: 0,
 		},
+		mkGenerationID: {
+			Type:        schema.TypeString,
+			Computed:    true,
+			Description: "The VM generation ID last verified on the node. A different generation requires an ownership check.",
+		},
 		mkVMID: {
 			Type:        schema.TypeInt,
 			Description: "The VM identifier",
@@ -1791,11 +1797,11 @@ func VM() *schema.Resource {
 	structure.MergeSchema(s, network.Schema())
 
 	return &schema.Resource{
-		Schema:        s,
-		CreateContext: vmCreate,
-		ReadContext:   vmRead,
-		UpdateContext: vmUpdate,
-		DeleteContext: vmDelete,
+		Schema:               s,
+		CreateWithoutTimeout: vmCreate,
+		ReadContext:          vmRead,
+		UpdateWithoutTimeout: vmUpdate,
+		DeleteWithoutTimeout: vmDelete,
 		CustomizeDiff: customdiff.All(
 			customdiff.All(network.CustomizeDiff()...),
 			initializationInterfaceCollisionDiff,
@@ -1983,9 +1989,6 @@ func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
 	clone := d.Get(mkClone).([]any)
-
-	// reset the default timeout for the create operation
-	ctx = context.WithoutCancel(ctx)
 
 	if len(clone) > 0 {
 		return vmCreateClone(ctx, d, m)
@@ -2905,11 +2908,6 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 
 	vmConfig, e = vmAPI.GetVM(ctx)
 	if e != nil {
-		if errors.Is(e, api.ErrResourceDoesNotExist) {
-			d.SetId("")
-			return nil
-		}
-
 		return diag.FromErr(e)
 	}
 
@@ -4369,7 +4367,7 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	// Retrieve the entire configuration in order to compare it to the state.
 	vmConfig, err := vmAPI.GetVM(ctx)
 	if err != nil {
-		if errors.Is(err, api.ErrResourceDoesNotExist) {
+		if vmAPI.IsAbsent(err) && !d.IsNewResource() {
 			d.SetId("")
 			return nil
 		}
@@ -4377,8 +4375,16 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 		return diag.FromErr(err)
 	}
 
+	if err := vmConfig.CheckGeneration(d.Get(mkGenerationID).(string)); err != nil {
+		return diag.FromErr(err)
+	}
+
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if err := d.Set(mkGenerationID, vmConfig.VMGenerationID); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -6210,9 +6216,6 @@ func vmAppendRemovedIPConfigDeletes(
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
-	// reset the default timeout for the update operation
-	ctx = context.WithoutCancel(ctx)
-
 	config := m.(proxmoxtf.ProviderConfiguration)
 
 	client, e := config.GetClient()
@@ -6232,17 +6235,24 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 
 	power := &vmPowerTracker{}
 
-	e = vmUpdatePool(ctx, d, client.Pool(), vmID)
-	if e != nil {
-		return diag.FromErr(e)
-	}
-
 	if nodeNameChanged {
 		oldNodeNameValue, _ := d.GetChange(mkNodeName)
 		oldNodeName = oldNodeNameValue.(string)
 	}
 
 	vmAPI := client.Node(oldNodeName).VM(vmID)
+
+	generation := d.Get(mkGenerationID).(string)
+
+	vmConfig, e := vmAPI.GetVMForWrite(ctx, generation)
+	if e != nil {
+		return diag.FromErr(e)
+	}
+
+	e = vmUpdatePool(ctx, d, client.Pool(), vmID)
+	if e != nil {
+		return diag.FromErr(e)
+	}
 
 	preMigrationDeletePlan := vmPreMigrationDeletePlan{set: map[string]struct{}{}}
 
@@ -6264,6 +6274,11 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		}
 
 		vmAPI = client.Node(nodeName).VM(vmID)
+
+		vmConfig, e = vmAPI.GetVMForWrite(ctx, generation)
+		if e != nil {
+			return diag.FromErr(e)
+		}
 	}
 
 	updateBody := &vms.UpdateRequestBody{}
@@ -6271,12 +6286,6 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	var del []string
 
 	resource := VM()
-
-	// Retrieve the entire configuration as we need to process certain values.
-	vmConfig, e := vmAPI.GetVM(ctx)
-	if e != nil {
-		return diag.FromErr(e)
-	}
 
 	// Prepare the new primitive configuration values.
 	if d.HasChange(mkACPI) {
@@ -7616,9 +7625,6 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		timeout = shutdownTimeout
 	}
 
-	// reset the default timeout for the delete operation
-	ctx = context.WithoutCancel(ctx)
-
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second+shutdownForceStopGrace)
 	defer cancel()
 
@@ -7648,6 +7654,16 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	}
 
 	vmAPI := client.Node(nodeName).VM(vmID)
+
+	generation := d.Get(mkGenerationID).(string)
+	if _, err := vmAPI.GetVMForWrite(ctx, generation); err != nil {
+		if vmAPI.IsAbsent(err) {
+			d.SetId("")
+			return nil
+		}
+
+		return diag.FromErr(err)
+	}
 
 	// Stop or shut down the virtual machine before deleting it.
 	status, err := vmAPI.GetVMStatus(ctx)
@@ -7685,21 +7701,11 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	purge := d.Get(mkPurgeOnDestroy).(bool)
 	deleteUnreferencedDisks := d.Get(mkDeleteUnreferencedDisksOnDestroy).(bool)
 
-	deleteResult := vmAPI.DeleteVM(ctx, purge, deleteUnreferencedDisks)
-	if errors.Is(deleteResult.Err(), api.ErrResourceDoesNotExist) {
-		d.SetId("")
-		return nil
-	}
+	deleteResult := vmAPI.DeleteStoppedVM(ctx, generation, purge, deleteUnreferencedDisks)
 
 	diags := sdkresource.TaskResultDiags(deleteResult, "VM delete")
 	if diags.HasError() {
 		return diags
-	}
-
-	// A broken connection or missing permission does not prove deletion.
-	err = vmAPI.WaitForVMStatus(ctx, "")
-	if !errors.Is(err, api.ErrResourceDoesNotExist) {
-		return diag.Errorf("could not confirm deletion of VM %d: %v", vmID, err)
 	}
 
 	d.SetId("")

@@ -52,6 +52,11 @@ func (r *Resource) Schema(
 			"unless explicitly overridden or deleted. Removing a configuration from Terraform stops managing " +
 			"it but does not delete it from the VM.",
 		Attributes: map[string]schema.Attribute{
+			"vm_generation_id": schema.StringAttribute{
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Description:   "The VM generation ID last verified on the node. A different generation requires an ownership check.",
+			},
 			"id": schema.Int64Attribute{
 				Computed: true,
 				Optional: true,
