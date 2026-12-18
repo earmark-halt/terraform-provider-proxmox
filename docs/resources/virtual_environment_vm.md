@@ -1029,7 +1029,10 @@ resource "proxmox_virtual_environment_vm" "prepared" {
 The initialization options are unavailable for clones. Import reads the
 existing disk's metadata. Guest changes to PK, KEK and db survive refresh and
 ordinary VM updates. Rotate keys in the guest. Changing the certificate marker
-in place is rejected. Creating a replacement VM consumes the configured source
+in place is rejected. When an existing EFI disk has a certificate marker
+or the VM has a TPM, omitting both initialization options still protects
+the existing disk against in-place changes to its type, format or enrollment.
+Creating a replacement VM consumes the configured source
 again, so check it before approving a replacement.
 
 ## Pool Management

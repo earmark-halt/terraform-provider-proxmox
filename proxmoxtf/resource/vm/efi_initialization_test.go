@@ -52,3 +52,17 @@ func TestCheckManagedFirmware(t *testing.T) {
 	cfg.TPMState = &vms.CustomTPMState{FileVolume: "local-lvm:vm-100-disk-1"}
 	require.NoError(t, checkManagedFirmware(cfg, existing, existing))
 }
+
+func TestProtectExistingEFI(t *testing.T) {
+	t.Parallel()
+
+	unmarked := []any{map[string]any{mkEFIDiskType: "4m"}}
+	marked := []any{map[string]any{mkEFIDiskMSCert: "2023k"}}
+	tpm := []any{map[string]any{mkTPMStateVersion: "v2.0"}}
+
+	require.True(t, protectExistingEFI(marked, unmarked, nil))
+	require.True(t, protectExistingEFI(unmarked, unmarked, tpm))
+	require.False(t, protectExistingEFI(unmarked, unmarked, nil))
+	require.False(t, protectExistingEFI(nil, marked, tpm))
+	require.False(t, protectExistingEFI(marked, nil, tpm))
+}

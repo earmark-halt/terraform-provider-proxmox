@@ -50,16 +50,31 @@ func initializeEFIDisk(disk *vms.CustomEFIDisk, raw cty.Value) error {
 	return nil
 }
 
+// A write-only source is absent after import. A caller can also omit the
+// optional certificate marker. Keep the guard for an existing marked disk
+// and for guests with a TPM, without changing legacy unmarked EFI-only VMs.
+func protectExistingEFI(before, after, tpm any) bool {
+	oldDisks, _ := before.([]any)
+	newDisks, _ := after.([]any)
+	devices, _ := tpm.([]any)
+
+	if len(oldDisks) == 0 || len(newDisks) == 0 {
+		return false
+	}
+
+	disk, _ := oldDisks[0].(map[string]any)
+	marker, _ := disk[mkEFIDiskMSCert].(string)
+
+	return marker != "" || len(devices) > 0
+}
+
 func efiInitializationDiff(_ context.Context, d *schema.ResourceDiff, _ any) error {
 	raw := d.GetRawConfig()
 	source := efiConfigValue(raw, mkEFIDiskImportFrom)
 	marker := efiConfigValue(raw, mkEFIDiskMSCert)
+	initializing := !source.IsNull() || !marker.IsNull()
 
-	if source.IsNull() && marker.IsNull() {
-		return nil
-	}
-
-	if len(d.Get(mkClone).([]any)) != 0 {
+	if initializing && len(d.Get(mkClone).([]any)) != 0 {
 		return errors.New("efi_disk.import_from and ms_cert cannot be used with clone")
 	}
 
@@ -67,7 +82,13 @@ func efiInitializationDiff(_ context.Context, d *schema.ResourceDiff, _ any) err
 		return nil
 	}
 
-	before, _ := d.GetChange(mkEFIDisk)
+	before, after := d.GetChange(mkEFIDisk)
+
+	oldTPM, _ := d.GetChange(mkTPMState)
+	if !initializing && !protectExistingEFI(before, after, oldTPM) {
+		return nil
+	}
+
 	if len(before.([]any)) == 0 {
 		return errors.New("efi_disk.import_from and ms_cert can only initialize a new VM")
 	}
