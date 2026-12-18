@@ -19,7 +19,8 @@ import (
 type Client struct {
 	api.Client
 
-	VMID int
+	NodeName string
+	VMID     int
 }
 
 func (c *Client) basePath() string {

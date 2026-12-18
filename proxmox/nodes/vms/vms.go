@@ -48,7 +48,7 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) 
 func (c *Client) CloneVMAsync(ctx context.Context, d *CloneRequestBody) (*string, error) {
 	resBody := &CloneResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("clone"), d, resBody)
+	err := c.requestTask(ctx, "clone", http.MethodPost, c.ExpandPath("clone"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error cloning VM: %w", err)
 	}
@@ -64,7 +64,7 @@ func (c *Client) CloneVMAsync(ctx context.Context, d *CloneRequestBody) (*string
 func (c *Client) ConvertToTemplate(ctx context.Context) tasks.TaskResult {
 	resBody := &UpdateAsyncResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("template"), nil, resBody)
+	err := c.requestTask(ctx, "template", http.MethodPost, c.ExpandPath("template"), nil, resBody, &resBody.Data)
 	if err != nil {
 		return tasks.TaskFailed(fmt.Errorf("error converting VM %d to template: %w", c.VMID, err))
 	}
@@ -99,7 +99,7 @@ func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody) tasks.TaskR
 func (c *Client) CreateVMAsync(ctx context.Context, d *CreateRequestBody) (*string, error) {
 	resBody := &CreateResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.basePath(), d, resBody)
+	err := c.requestTask(ctx, "create", http.MethodPost, c.basePath(), d, resBody, &resBody.TaskID)
 	if err != nil {
 		return nil, fmt.Errorf("error creating VM: %w", err)
 	}
@@ -130,7 +130,7 @@ func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDi
 		resBody := &DeleteResponseBody{}
 		path := fmt.Sprintf("?destroy-unreferenced-disks=%d&purge=%d", destroyUnreferencedDisksValue, purgeValue)
 
-		err := c.DoRequest(ctx, http.MethodDelete, c.ExpandPath(path), nil, resBody)
+		err := c.requestTask(ctx, "delete", http.MethodDelete, c.ExpandPath(path), nil, resBody, &resBody.TaskID)
 		if err != nil {
 			return nil, fmt.Errorf("error deleting VM: %w", err)
 		}
@@ -266,7 +266,7 @@ func (c *Client) MigrateVM(ctx context.Context, d *MigrateRequestBody) tasks.Tas
 func (c *Client) MigrateVMAsync(ctx context.Context, d *MigrateRequestBody) (*string, error) {
 	resBody := &MigrateResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("migrate"), d, resBody)
+	err := c.requestTask(ctx, "migrate", http.MethodPost, c.ExpandPath("migrate"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error migrating VM: %w", err)
 	}
@@ -297,7 +297,7 @@ func (c *Client) MoveVMDisk(ctx context.Context, d *MoveDiskRequestBody) tasks.T
 func (c *Client) MoveVMDiskAsync(ctx context.Context, d *MoveDiskRequestBody) (*string, error) {
 	resBody := &MoveDiskResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("move_disk"), d, resBody)
+	err := c.requestTask(ctx, "move_disk", http.MethodPost, c.ExpandPath("move_disk"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error moving VM disk: %w", err)
 	}
@@ -372,7 +372,7 @@ func (c *Client) RebootVM(ctx context.Context, d *RebootRequestBody) tasks.TaskR
 func (c *Client) RebootVMAsync(ctx context.Context, d *RebootRequestBody) (*string, error) {
 	resBody := &RebootResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/reboot"), d, resBody)
+	err := c.requestTask(ctx, "reboot", http.MethodPost, c.ExpandPath("status/reboot"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error rebooting VM: %w", err)
 	}
@@ -419,7 +419,7 @@ func (c *Client) ResizeVMDisk(ctx context.Context, d *ResizeDiskRequestBody) tas
 func (c *Client) ResizeVMDiskAsync(ctx context.Context, d *ResizeDiskRequestBody) (*string, error) {
 	resBody := &MoveDiskResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPut, c.ExpandPath("resize"), d, resBody)
+	err := c.requestTask(ctx, "resize", http.MethodPut, c.ExpandPath("resize"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error moving VM disk: %w", err)
 	}
@@ -445,7 +445,7 @@ func (c *Client) ShutdownVM(ctx context.Context, d *ShutdownRequestBody) tasks.T
 func (c *Client) ShutdownVMAsync(ctx context.Context, d *ShutdownRequestBody) (*string, error) {
 	resBody := &ShutdownResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/shutdown"), d, resBody)
+	err := c.requestTask(ctx, "shutdown", http.MethodPost, c.ExpandPath("status/shutdown"), d, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error shutting down VM: %w", err)
 	}
@@ -487,7 +487,7 @@ func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, err
 	var alreadyRunning bool
 
 	err := op.Do(ctx, func() error {
-		err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/start"), reqBody, resBody)
+		err := c.requestTask(ctx, "start", http.MethodPost, c.ExpandPath("status/start"), reqBody, resBody, &resBody.Data)
 		if err != nil && strings.Contains(err.Error(), "already running") {
 			alreadyRunning = true
 			return nil
@@ -524,7 +524,7 @@ func (c *Client) StopVM(ctx context.Context) tasks.TaskResult {
 func (c *Client) StopVMAsync(ctx context.Context) (*string, error) {
 	resBody := &StopResponseBody{}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/stop"), nil, resBody)
+	err := c.requestTask(ctx, "stop", http.MethodPost, c.ExpandPath("status/stop"), nil, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error stopping VM: %w", err)
 	}
@@ -574,7 +574,7 @@ func (c *Client) UpdateVMAsync(ctx context.Context, d *UpdateRequestBody) (*stri
 	// worker start ("got no worker upid").
 	reqBody := &updateAsyncRequestBody{UpdateRequestBody: d, BackgroundDelay: updateBackgroundDelay}
 
-	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), reqBody, resBody)
+	err := c.requestTask(ctx, "update", http.MethodPost, c.ExpandPath("config"), reqBody, resBody, &resBody.Data)
 	if err != nil {
 		return nil, fmt.Errorf("error updating VM: %w", err)
 	}

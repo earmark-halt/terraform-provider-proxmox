@@ -1980,6 +1980,8 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 }
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+
 	clone := d.Get(mkClone).([]any)
 
 	// reset the default timeout for the create operation
@@ -6206,6 +6208,8 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+
 	// reset the default timeout for the update operation
 	ctx = context.WithoutCancel(ctx)
 
@@ -7603,6 +7607,8 @@ func vmRefreshPendingDiskConfig(
 }
 
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+
 	timeout := d.Get(mkTimeoutStopVM).(int)
 	shutdownTimeout := d.Get(mkTimeoutShutdownVM).(int)
 

@@ -53,13 +53,14 @@ var (
 
 // Resource implements the resource.Resource interface for managing VMs.
 type Resource struct {
-	client      proxmox.Client
-	idGenerator cluster.IDGenerator
+	taskResource string
+	client       proxmox.Client
+	idGenerator  cluster.IDGenerator
 }
 
 // NewResource creates a new resource for managing VMs.
 func NewResource() resource.Resource {
-	return &Resource{}
+	return &Resource{taskResource: "proxmox_virtual_environment_vm2"}
 }
 
 // Metadata defines the name of the resource.
@@ -97,6 +98,8 @@ func (r *Resource) Configure(
 
 // Create creates a new VM.
 func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var plan Model
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -218,6 +221,8 @@ func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *res
 
 // Update updates the VM with the new configuration.
 func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var plan, state Model
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -324,6 +329,8 @@ func (r *Resource) update(ctx context.Context, plan, state Model, diags *diag.Di
 
 // Delete deletes the VM.
 func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var state Model
 
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)

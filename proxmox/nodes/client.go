@@ -60,8 +60,9 @@ func (c *Client) Container(vmID int) *containers.Client {
 // VM returns a client for managing a specific VM.
 func (c *Client) VM(vmID int) *vms.Client {
 	return &vms.Client{
-		Client: c,
-		VMID:   vmID,
+		Client:   c,
+		NodeName: c.NodeName,
+		VMID:     vmID,
 	}
 }
 

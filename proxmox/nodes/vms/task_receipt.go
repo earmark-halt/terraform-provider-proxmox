@@ -1,0 +1,172 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+package vms
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
+)
+
+type resourceKey struct{}
+
+// WithTaskResource associates a VM request with its provider resource type.
+// The protocol does not send the HCL instance address to the provider.
+func WithTaskResource(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, resourceKey{}, name)
+}
+
+// A single file per attempt avoids shared offsets across plugin processes.
+// Deliberately exclude configuration, HTTP headers, bodies and error text.
+type taskReceipt struct {
+	Version      int     `json:"version"`
+	RequestID    string  `json:"request_id"`
+	ResourceType string  `json:"resource_type"`
+	Operation    string  `json:"operation"`
+	Node         string  `json:"node"`
+	VMID         int     `json:"vmid"`
+	SourceNode   string  `json:"source_node,omitempty"`
+	SourceVMID   int     `json:"source_vmid,omitempty"`
+	Status       string  `json:"status"`
+	UPID         *string `json:"upid"`
+}
+
+func (c *Client) receipt(ctx context.Context, operation string, body any) taskReceipt {
+	typ, _ := ctx.Value(resourceKey{}).(string)
+	if typ == "" {
+		typ = "qemu"
+	}
+
+	r := taskReceipt{Version: 1, RequestID: uuid.NewString(), ResourceType: typ, Operation: operation, Node: c.NodeName, VMID: c.VMID, Status: "pending"}
+
+	switch req := body.(type) {
+	case *CreateRequestBody:
+		// UpdateRequestBody aliases CreateRequestBody. Config POSTs are wrapped.
+		if operation == "create" {
+			r.VMID = req.VMID
+		}
+	case *CloneRequestBody:
+		r.SourceNode, r.SourceVMID = c.NodeName, c.VMID
+
+		r.VMID = req.VMIDNew
+		if req.TargetNodeName != nil && *req.TargetNodeName != "" {
+			r.Node = *req.TargetNodeName
+		}
+	case *MigrateRequestBody:
+		r.SourceNode, r.SourceVMID = c.NodeName, c.VMID
+		r.Node = req.TargetNode
+	}
+
+	return r
+}
+
+func (r *taskReceipt) save(f *os.File) error {
+	if err := json.NewEncoder(f).Encode(r); err != nil {
+		return fmt.Errorf("write task receipt: %w", err)
+	}
+
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync task receipt: %w", err)
+	}
+
+	return nil
+}
+
+func (r *taskReceipt) begin(dir string) (*os.File, error) {
+	info, err := os.Lstat(dir)
+	if !filepath.IsAbs(dir) || err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return nil, errors.New("PROXMOX_VE_TASK_DIR must be an existing private absolute directory (0700)")
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open task receipt directory: %w", err)
+	}
+	defer root.Close()
+
+	actual, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, actual) || actual.Mode().Perm() != 0o700 {
+		return nil, errors.New("VM task directory changed before dispatch")
+	}
+
+	f, err := root.OpenFile(r.RequestID+".jsonl", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open new VM task receipt: %w", err)
+	}
+
+	if err = r.save(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	return f, nil
+}
+
+func (r *taskReceipt) response(id *string, requestErr error) error {
+	r.Status = "unknown"
+
+	if requestErr != nil {
+		return requestErr
+	}
+
+	if id == nil || *id == "" {
+		if r.Operation == "update" || r.Operation == "template" {
+			r.Status = "no_upid"
+		}
+
+		return nil
+	}
+
+	parsed, err := tasks.ParseTaskID(*id)
+	if err != nil || !strings.HasSuffix(*id, ":") || strings.ContainsAny(*id, "\r\n\t /") ||
+		strings.Count(*id, ":") != 8 || !strings.Contains(parsed.User, "@") {
+		return errors.New("invalid VM task identifier in response, verify the target before retrying")
+	}
+
+	r.Status, r.UPID = "accepted", id
+
+	return nil
+}
+
+// requestTask records the original response before the first status read.
+// If interrupted after the first sync, the pending receipt remains ambiguous.
+func (c *Client) requestTask(ctx context.Context, operation, method, path string, body, response any, id **string) error {
+	dir := os.Getenv("PROXMOX_VE_TASK_DIR")
+	if dir == "" {
+		return c.DoRequest(ctx, method, path, body, response)
+	}
+
+	receipt := c.receipt(ctx, operation, body)
+
+	f, err := receipt.begin(dir)
+	if err != nil {
+		return err
+	}
+
+	*id = nil
+	requestErr := c.DoRequest(ctx, method, path, body, response)
+	err = receipt.response(*id, requestErr)
+	saveErr := receipt.save(f)
+
+	closeErr := f.Close()
+	if saveErr != nil || closeErr != nil {
+		return fmt.Errorf("receipt %s failed after dispatch, verify the VM first: %w", receipt.RequestID, errors.Join(saveErr, closeErr))
+	}
+
+	tflog.Debug(ctx, "Recorded VM task response", map[string]any{"pve_request_id": receipt.RequestID, "operation": operation, "status": receipt.Status})
+
+	return err
+}

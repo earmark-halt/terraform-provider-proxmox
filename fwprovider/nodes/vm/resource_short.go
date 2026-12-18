@@ -31,7 +31,7 @@ type resourceShort struct {
 
 // NewShortResource creates a new short-named VM2 resource.
 func NewShortResource() resource.Resource {
-	return &resourceShort{}
+	return &resourceShort{Resource: Resource{taskResource: "proxmox_vm"}}
 }
 
 // Metadata defines the short resource type name.

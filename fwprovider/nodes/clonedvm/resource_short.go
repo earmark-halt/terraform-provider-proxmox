@@ -25,7 +25,7 @@ var (
 
 // NewShortResource creates the short-name alias proxmox_cloned_vm.
 func NewShortResource() resource.Resource {
-	return &resourceShort{}
+	return &resourceShort{Resource: Resource{taskResource: "proxmox_cloned_vm"}}
 }
 
 func (r *resourceShort) Metadata(

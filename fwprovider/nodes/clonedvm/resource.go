@@ -54,13 +54,14 @@ var (
 
 // Resource implements a cloned VM managed resource.
 type Resource struct {
-	client      proxmox.Client
-	idGenerator cluster.IDGenerator
+	taskResource string
+	client       proxmox.Client
+	idGenerator  cluster.IDGenerator
 }
 
 // NewResource creates the cloned VM resource.
 func NewResource() resource.Resource {
-	return &Resource{}
+	return &Resource{taskResource: "proxmox_virtual_environment_cloned_vm"}
 }
 
 // Metadata sets the resource name.
@@ -98,6 +99,8 @@ func (r *Resource) Configure(
 
 // Create clones and configures the VM.
 func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var plan Model
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -270,6 +273,8 @@ func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *res
 
 // Update applies managed config changes.
 func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var plan Model
 	var state Model
 
@@ -354,6 +359,8 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 
 // Delete removes the VM.
 func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	ctx = vms.WithTaskResource(ctx, r.taskResource)
+
 	var state Model
 
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
