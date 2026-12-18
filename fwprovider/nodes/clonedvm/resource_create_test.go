@@ -41,6 +41,8 @@ func TestCreateKeepsClonedVMInStateWhenALaterStepFails(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cluster/nextid"):
+			write(w, `{"data":"101"}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/nodes/pve/qemu/100/clone"):
 			write(w, `{"data":"`+upid+`"}`)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/status") &&
@@ -111,6 +113,7 @@ func TestCreateKeepsClonedVMInStateWhenALaterStepFails(t *testing.T) {
 	require.False(t, diags.HasError(), diags)
 	require.Equal(t, int64(101), state.ID.ValueInt64())
 	require.Equal(t, "pve", state.NodeName.ValueString())
+	require.Equal(t, "unverified", state.VMGenerationID.ValueString())
 	require.True(t, state.StopOnDestroy.ValueBool())
 	require.True(t, state.PurgeOnDestroy.ValueBool())
 	require.Equal(t, int64(100), state.Clone.SourceVMID.ValueInt64())

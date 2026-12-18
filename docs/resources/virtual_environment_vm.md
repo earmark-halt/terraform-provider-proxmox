@@ -791,7 +791,19 @@ VM's configuration before retrying. An occupied VM ID alone cannot establish
 ownership. If creation succeeded and the VM belongs to this configuration,
 import it and review the plan. A missing response never authorizes cleanup.
 Only a timeout acquiring a lock is retried automatically for create, clone and
-delete operations.
+delete operations. Set an explicit `vm_id` for recovery across CLI runs. The
+provider checks that this ID is available before sending a new create or clone.
+This check does not reserve an ID or detect an in-flight request before the
+server has allocated the guest. Never schedule an automatic retry of a failed
+apply. A subsequent run with automatic IDs could allocate another VM.
+
+If an error occurs after a successful create or clone, the SDK may mark the
+object for replacement. A stored `vm_generation_id` of `unverified` blocks
+this replacement. Back up the state, check the original task and the guest,
+then recover the verified VM using import into an empty binding. Keep one
+active state owner throughout. Review the entire plan before changing the VM.
+See [VM task receipts](../guides/vm-task-receipts.md) for capturing the worker
+identifier without debug logging.
 
 ```hcl
 import {

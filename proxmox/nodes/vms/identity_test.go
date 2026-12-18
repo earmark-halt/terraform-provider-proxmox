@@ -25,6 +25,7 @@ func TestVMGeneration(t *testing.T) {
 
 	cfg := &GetResponseData{VMGenerationID: new("original")}
 	require.NoError(t, cfg.CheckGeneration(""))
+	require.ErrorContains(t, cfg.CheckGeneration(UnverifiedGeneration), "unverified")
 	require.NoError(t, cfg.CheckGeneration("original"))
 	require.Error(t, cfg.CheckGeneration("different"))
 	cfg.VMGenerationID = nil

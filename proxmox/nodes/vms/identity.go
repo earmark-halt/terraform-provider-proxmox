@@ -17,9 +17,18 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
 )
 
+// UnverifiedGeneration marks a partial create. The engine can mark an ID returned with an error as tainted. A later
+// apply must not replace a VM before the operator has checked the binding.
+// PVE generation IDs are UUIDs, so this value cannot be a valid generation.
+const UnverifiedGeneration = "unverified"
+
 // CheckGeneration detects an ID reused by another VM or restored from a
 // snapshot. Import and the first refresh of legacy state have no prior ID.
 func (v *GetResponseData) CheckGeneration(expected string) error {
+	if expected == UnverifiedGeneration {
+		return errors.New("unverified VM after a partial create. Verify ownership before recovering state through import")
+	}
+
 	if expected != "" && (v.VMGenerationID == nil || *v.VMGenerationID != expected) {
 		return errors.New("VM generation no longer matches state. Verify ownership and any restore before re-importing")
 	}

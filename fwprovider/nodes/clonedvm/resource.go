@@ -127,6 +127,9 @@ func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp 
 		}
 
 		plan.ID = types.Int64Value(int64(id))
+	} else if err := r.client.Cluster().CheckVMIDAvailable(ctx, int(plan.ID.ValueInt64())); err != nil {
+		resp.Diagnostics.AddError("Unable to Confirm VM ID Availability", err.Error())
+		return
 	}
 
 	sourceNode := plan.Clone.SourceNodeName.ValueString()
@@ -169,8 +172,9 @@ func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp 
 		return
 	}
 
-	// The VM exists from here on. Store what Delete needs, so a failure in a later step leaves a tainted resource
-	// that the next apply replaces, instead of a VM outside the state.
+	// Retain the binding without allowing a later apply to replace an
+	// unverified VM. Only successful readback overwrites the marker.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("vm_generation_id"), types.StringValue(vms.UnverifiedGeneration))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), plan.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("node_name"), plan.NodeName)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("clone"), plan.Clone)...)

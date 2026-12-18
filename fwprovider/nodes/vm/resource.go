@@ -120,13 +120,22 @@ func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp 
 		}
 
 		plan.ID = types.Int64Value(int64(id))
+	} else if err := r.client.Cluster().CheckVMIDAvailable(ctx, int(plan.ID.ValueInt64())); err != nil {
+		resp.Diagnostics.AddError("Unable to Confirm VM ID Availability", err.Error())
+		return
 	}
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	r.create(ctx, plan, &resp.Diagnostics)
+	if r.create(ctx, plan, &resp.Diagnostics) {
+		// Keep the binding but refuse replacement if a later step fails.
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), plan.ID)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("node_name"), plan.NodeName)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("timeouts"), plan.Timeouts)...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("vm_generation_id"), types.StringValue(vms.UnverifiedGeneration))...)
+	}
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -149,7 +158,7 @@ func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp 
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
-func (r *Resource) create(ctx context.Context, plan Model, diags *diag.Diagnostics) {
+func (r *Resource) create(ctx context.Context, plan Model, diags *diag.Diagnostics) bool {
 	createBody := &vms.CreateRequestBody{
 		Description: plan.Description.ValueStringPointer(),
 		Name:        plan.Name.ValueStringPointer(),
@@ -164,14 +173,14 @@ func (r *Resource) create(ctx context.Context, plan Model, diags *diag.Diagnosti
 	vga.FillCreateBody(ctx, plan.VGA, createBody, diags)
 
 	if diags.HasError() {
-		return
+		return false
 	}
 
 	// .VM(0) is used to create a new VM, the VM ID is not used in the API URL
 	vmAPI := r.client.Node(plan.NodeName.ValueString()).VM(0)
 
 	if vmAPI.CreateVM(ctx, createBody).AddDiags(diags, fmt.Sprintf("Unable to Create VM %d", plan.ID.ValueInt64())) {
-		return
+		return false
 	}
 
 	// Convert to template if requested
@@ -181,6 +190,8 @@ func (r *Resource) create(ctx context.Context, plan Model, diags *diag.Diagnosti
 		vmAPI = r.client.Node(plan.NodeName.ValueString()).VM(int(plan.ID.ValueInt64()))
 		vmAPI.ConvertToTemplate(ctx).AddDiags(diags, fmt.Sprintf("Unable to Convert VM %d to Template", plan.ID.ValueInt64()))
 	}
+
+	return true
 }
 
 func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

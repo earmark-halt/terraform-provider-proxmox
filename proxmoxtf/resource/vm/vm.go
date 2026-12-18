@@ -1987,14 +1987,27 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+	var diags diag.Diagnostics
 
-	clone := d.Get(mkClone).([]any)
-
-	if len(clone) > 0 {
-		return vmCreateClone(ctx, d, m)
+	if len(d.Get(mkClone).([]any)) > 0 {
+		diags = vmCreateClone(ctx, d, m)
+	} else {
+		diags = vmCreateCustom(ctx, d, m)
 	}
 
-	return vmCreateCustom(ctx, d, m)
+	if diags.HasError() && d.Id() != "" {
+		if err := d.Set(mkGenerationID, vms.UnverifiedGeneration); err != nil {
+			diags = append(diags, diag.FromErr(err)...)
+		}
+
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "VM binding requires reconciliation",
+			Detail:   fmt.Sprintf("VM %s may exist after a partial create. Verify the task and ownership before import.", d.Id()),
+		})
+	}
+
+	return diags
 }
 
 // Check for an existing CloudInit IDE drive. If no such drive is found, return the specified `defaultValue`.
@@ -2410,6 +2423,8 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		if err != nil {
 			return diag.FromErr(err)
 		}
+	} else if checkErr := client.Cluster().CheckVMIDAvailable(ctx, vmID); checkErr != nil {
+		return diag.FromErr(checkErr)
 	}
 
 	fullCopy := types.CustomBool(cloneFull)
@@ -3251,6 +3266,8 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		if e != nil {
 			return diag.FromErr(e)
 		}
+	} else if checkErr := client.Cluster().CheckVMIDAvailable(ctx, vmID); checkErr != nil {
+		return diag.FromErr(checkErr)
 	}
 
 	diskDeviceObjects, err := disk.GetDiskDeviceObjects(d, resource, nil)
@@ -4334,6 +4351,10 @@ func canGracefullyShutdown(ctx context.Context, vmAPI *vms.Client) (bool, diag.D
 }
 
 func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
+		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
+	}
+
 	config := m.(proxmoxtf.ProviderConfiguration)
 
 	client, err := config.GetClient()
@@ -6214,6 +6235,10 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
+		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
+	}
+
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
 	config := m.(proxmoxtf.ProviderConfiguration)
@@ -7616,6 +7641,10 @@ func vmRefreshPendingDiskConfig(
 }
 
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
+		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
+	}
+
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
 	timeout := d.Get(mkTimeoutStopVM).(int)
