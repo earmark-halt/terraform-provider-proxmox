@@ -685,6 +685,12 @@ Qemu-guest-agent is an application which can be installed inside guest VM, see
 [Proxmox Wiki](https://pve.proxmox.com/wiki/Qemu-guest-agent) and [Proxmox
 Documentation](https://pve.proxmox.com/pve-docs/pve-admin-guide.html#qm_qemu_agent)
 
+Changing `started` to `false` on a running VM uses `Stop` when the guest agent
+is disabled. This cuts power immediately, even with ACPI enabled. Shut down
+the guest cleanly before applying the change if it has data to flush.
+With the agent enabled the provider requests `Shutdown` with a forced stop
+after the shutdown timeout. The `stop_on_destroy` setting only affects deletion.
+
 For VM with `agent.enabled = false`, Proxmox uses ACPI for `Shutdown` and
 `Reboot`, and `qemu-guest-agent` is not needed inside the VM. For some VMs,
 the shutdown process may not work, causing the VM to be stuck on destroying.

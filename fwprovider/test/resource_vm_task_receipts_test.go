@@ -157,6 +157,9 @@ func TestAccResourceVMPowerOnlyDispatch(t *testing.T) {
 	}
 
 	require.Equal(t, 1, operations["start"])
-	require.Equal(t, 1, operations["shutdown"])
+	// Without a guest agent the SDK update path stops the VM directly.
+	require.Equal(t, 1, operations["stop"])
+	require.Zero(t, operations["shutdown"])
+	require.Zero(t, operations["reboot"])
 	require.Equal(t, 1, operations["update"])
 }
