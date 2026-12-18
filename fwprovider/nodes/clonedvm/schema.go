@@ -203,7 +203,7 @@ func cloneAttribute() schema.Attribute {
 				},
 			},
 			"retries": schema.Int64Attribute{
-				Description: "Number of retries for clone operations.",
+				Description: "Maximum attempts after a lock refusal before dispatch. A worker failure will not resubmit the clone.",
 				Optional:    true,
 				Computed:    true,
 				Default:     int64default.StaticInt64(3),

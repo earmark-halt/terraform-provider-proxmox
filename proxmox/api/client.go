@@ -140,6 +140,11 @@ func rejectEndpointDowngrade(endpointHost string) func(*http.Request, []*http.Re
 		}
 
 		origin := via[0].URL
+		// Following a 307 or 308 can submit the same write twice.
+		if strings.EqualFold(origin.Host, endpointHost) && via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+			return http.ErrUseLastResponse
+		}
+
 		if origin.Scheme == "https" && strings.EqualFold(origin.Host, endpointHost) && req.URL.Scheme != "https" {
 			return fmt.Errorf("refusing to follow a redirect from the API endpoint to non-HTTPS URL %s", req.URL.Redacted())
 		}
@@ -297,23 +302,39 @@ func (c *client) DoRequest(
 		)
 	}
 
-	//nolint:bodyclose
-	res, err := retry.NewWithData[*http.Response](
-		retry.Context(ctx),
-		retry.RetryIf(func(err error) bool {
-			if urlErr, ok := errors.AsType[*url.Error](err); ok {
-				return strings.ToUpper(urlErr.Op) == http.MethodGet
-			}
+	const attempts = 3
+	var attempt int
+	gateway := errors.New("temporary gateway failure")
+	canRetry := req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody)
 
-			return false
+	// The final response goes through the ordinary HTTP error decoder.
+	//nolint:bodyclose // closed below or before the next attempt
+	res, err := retry.NewWithData[*http.Response](
+		retry.Context(ctx), retry.Attempts(attempts), retry.LastErrorOnly(true),
+		retry.RetryIf(func(err error) bool {
+			_, urlErr := errors.AsType[*url.Error](err)
+			return canRetry && (urlErr || errors.Is(err, gateway))
 		}),
-		retry.LastErrorOnly(true),
-		retry.Attempts(3),
-	).Do(
-		func() (*http.Response, error) {
-			return c.conn.httpClient.Do(req)
-		},
-	)
+	).Do(func() (*http.Response, error) {
+		attempt++
+
+		resp, doErr := c.conn.httpClient.Do(req)
+		if doErr != nil {
+			return nil, fmt.Errorf("API transport: %w", doErr)
+		}
+
+		if !canRetry || attempt == attempts {
+			return resp, nil
+		}
+
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 595, 596, 597:
+			utils.CloseOrLogError(ctx)(resp.Body)
+			return nil, gateway
+		default:
+			return resp, nil
+		}
+	})
 	if err != nil {
 		return fmt.Errorf("failed to perform HTTP %s request (path: %s) - Reason: %w",
 			method,

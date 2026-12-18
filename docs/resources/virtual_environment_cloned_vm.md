@@ -300,7 +300,7 @@ Optional:
 - `bandwidth_limit` (Number) Clone bandwidth limit in MB/s.
 - `full` (Boolean) Perform a full clone (true) or linked clone (false).
 - `pool_id` (String) Pool to assign the cloned VM to.
-- `retries` (Number) Number of retries for clone operations.
+- `retries` (Number) Maximum attempts after a lock refusal before dispatch. A worker failure will not resubmit the clone.
 - `snapshot_name` (String) Snapshot name to clone from.
 - `source_node_name` (String) Source node of the VM/template. Defaults to target node if unset.
 - `target_datastore` (String) Target datastore for cloned disks.

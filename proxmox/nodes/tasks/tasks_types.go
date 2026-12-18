@@ -20,6 +20,7 @@ type GetTaskStatusResponseBody struct {
 
 // GetTaskStatusResponseData contains the data from a node get task status response.
 type GetTaskStatusResponseData struct {
+	UPID     string `json:"upid,omitempty"`
 	PID      int    `json:"pid,omitempty"`
 	Status   string `json:"status,omitempty"`
 	ExitCode string `json:"exitstatus,omitempty"`

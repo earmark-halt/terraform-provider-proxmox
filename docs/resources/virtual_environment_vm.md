@@ -187,7 +187,7 @@ output "ubuntu_vm_public_key" {
     - `node_name` - (Optional) The name of the source node (leave blank, if
         equal to the `node_name` argument).
     - `retries` - (Optional) Number of attempts when Proxmox times out
-        acquiring a lock before cloning.
+        acquiring a lock before dispatch. A failure after a worker ID is returned will not resubmit the clone.
     - `vm_id` - (Required) The identifier for the source VM.
     - `full` - (Optional) Full or linked clone (defaults to `true`).
 - `cpu` - (Optional) The CPU configuration.

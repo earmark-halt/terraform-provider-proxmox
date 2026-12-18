@@ -25,6 +25,20 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/utils/ip"
 )
 
+// A proxy, a failed status read or a task log can contain the same text as
+// an actual dispatch refusal. Only the latter permits a second write.
+func lockRefused(err error) bool {
+	e, ok := errors.AsType[*api.HTTPError](err)
+	return ok && e.Code == http.StatusInternalServerError && retry.IsLockTimeout(e)
+}
+
+// A worker start failure can still leave a partial guest on create or clone.
+// Use this only for endpoints with no side effects before worker startup.
+func workerNotStarted(err error) bool {
+	e, ok := errors.AsType[*api.HTTPError](err)
+	return ok && e.Code == http.StatusInternalServerError && retry.IsNoWorkerUPID(e)
+}
+
 // CloneVM clones a virtual machine.
 // The returned TaskResult carries any warnings from the task log.
 func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) tasks.TaskResult {
@@ -36,7 +50,7 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) 
 	op := retry.NewTaskOperation("VM clone",
 		retry.WithAttempts(uint(retries)),
 		retry.WithBaseDelay(10*time.Second),
-		retry.WithRetryIf(retry.IsLockTimeout),
+		retry.WithoutTaskRetry(), retry.WithRetryIf(lockRefused),
 	)
 
 	return c.Tasks().DoTask(ctx, op,
@@ -80,7 +94,7 @@ func (c *Client) ConvertToTemplate(ctx context.Context) tasks.TaskResult {
 func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody) tasks.TaskResult {
 	// A proxy timeout can hide a successful POST. An occupied ID does not
 	// establish ownership. Retry only if the lock was never acquired.
-	op := retry.NewTaskOperation("VM create", retry.WithRetryIf(retry.IsLockTimeout))
+	op := retry.NewTaskOperation("VM create", retry.WithoutTaskRetry(), retry.WithRetryIf(lockRefused))
 
 	res := c.Tasks().DoTask(ctx, op,
 		func() (*string, error) { return c.CreateVMAsync(ctx, d) },
@@ -124,7 +138,7 @@ func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDi
 	}
 
 	// Never redispatch a DELETE against a potentially reused ID after a lost response.
-	op := retry.NewTaskOperation("VM delete", retry.WithRetryIf(retry.IsLockTimeout))
+	op := retry.NewTaskOperation("VM delete", retry.WithoutTaskRetry(), retry.WithRetryIf(lockRefused))
 
 	return c.Tasks().DoTask(ctx, op, func() (*string, error) {
 		resBody := &DeleteResponseBody{}
@@ -386,33 +400,9 @@ func (c *Client) RebootVMAsync(ctx context.Context, d *RebootRequestBody) (*stri
 
 // ResizeVMDisk resizes a virtual machine disk.
 func (c *Client) ResizeVMDisk(ctx context.Context, d *ResizeDiskRequestBody) tasks.TaskResult {
-	// Retry wraps the entire operation (dispatch + wait) because "does not exist"
-	// errors can come from WaitForTask on NFS storage when a disk was just moved
-	// and the storage needs time to sync.
-	op := retry.NewAPICallOperation("VM disk resize",
-		retry.WithAttempts(5),
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") ||
-				strings.Contains(err.Error(), "does not exist")
-		}),
-	)
+	op := retry.NewTaskOperation("VM disk resize", retry.WithoutTaskRetry(), retry.WithRetryIf(workerNotStarted))
 
-	var taskResult tasks.TaskResult
-
-	if err := op.Do(ctx, func() error {
-		taskID, err := c.ResizeVMDiskAsync(ctx, d)
-		if err != nil {
-			return err
-		}
-
-		taskResult = c.Tasks().WaitForTask(ctx, *taskID)
-
-		return taskResult.Err()
-	}); err != nil && taskResult.Err() == nil {
-		return tasks.TaskFailed(err)
-	}
-
-	return taskResult
+	return c.Tasks().DoTask(ctx, op, func() (*string, error) { return c.ResizeVMDiskAsync(ctx, d) })
 }
 
 // ResizeVMDiskAsync resizes a virtual machine disk asynchronously.
@@ -481,7 +471,7 @@ func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, err
 	resBody := &StartResponseBody{}
 
 	op := retry.NewAPICallOperation("VM start",
-		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+		retry.WithRetryIf(workerNotStarted),
 	)
 
 	var alreadyRunning bool
@@ -556,9 +546,8 @@ func (c *Client) UpdateVMWithResult(ctx context.Context, d *UpdateRequestBody) t
 	// PVE drops the synchronous PUT after 30 seconds while the update carries on. A worker that failed to start
 	// ("got no worker upid") is never run by PVE, so the request can be sent again.
 	op := retry.NewTaskOperation("VM config update",
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout")
-		}),
+		retry.WithoutTaskRetry(),
+		retry.WithRetryIf(workerNotStarted),
 	)
 
 	return c.Tasks().DoTask(ctx, op,
@@ -751,7 +740,7 @@ func (c *Client) WaitForVMConfigUnlock(ctx context.Context, ignoreErrorResponse 
 
 	op := retry.NewPollOperation("VM config unlock",
 		retry.WithRetryIf(func(err error) bool {
-			return errors.Is(err, stillLocked) || ignoreErrorResponse
+			return errors.Is(err, stillLocked) || (ignoreErrorResponse && errors.Is(err, api.ErrResourceDoesNotExist))
 		}),
 	)
 
@@ -772,7 +761,7 @@ func (c *Client) WaitForVMConfigUnlock(ctx context.Context, ignoreErrorResponse 
 		return fmt.Errorf("timeout while waiting for VM %d configuration to become unlocked", c.VMID)
 	}
 
-	if err != nil && !ignoreErrorResponse {
+	if err != nil {
 		return fmt.Errorf("error waiting for VM %d configuration to become unlocked: %w", c.VMID, err)
 	}
 

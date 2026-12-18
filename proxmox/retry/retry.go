@@ -56,6 +56,12 @@ func WithRetryIf(fn func(error) bool) Option {
 	return func(o *Operation) { o.retryIf = fn }
 }
 
+// WithoutTaskRetry prevents a failed status read or worker error from ever
+// replaying an accepted write. Dispatch errors still use WithRetryIf.
+func WithoutTaskRetry() Option {
+	return func(o *Operation) { o.retryTaskIf = nil }
+}
+
 // WithAlreadyDoneCheck sets a predicate that detects when a retry attempt finds
 // evidence that the first attempt already succeeded (e.g. "already exists").
 // Only a retry that follows a failed dispatch counts it as done. Otherwise a matching error is final and not retried.

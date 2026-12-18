@@ -610,7 +610,7 @@ func VM() *schema.Resource {
 				Schema: map[string]*schema.Schema{
 					mkCloneRetries: {
 						Type:        schema.TypeInt,
-						Description: "The number of Retries to create a clone",
+						Description: "Maximum attempts after a lock refusal before dispatch",
 						Optional:    true,
 						ForceNew:    true,
 						Default:     dvCloneRetries,

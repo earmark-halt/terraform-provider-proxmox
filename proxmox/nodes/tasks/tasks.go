@@ -39,6 +39,10 @@ func (c *Client) GetTaskStatus(ctx context.Context, upid string) (*GetTaskStatus
 		return nil, api.ErrNoDataObjectInResponse
 	}
 
+	if resBody.Data.UPID != "" && resBody.Data.UPID != upid {
+		return nil, errors.New("task status returned a different worker ID")
+	}
+
 	return resBody.Data, nil
 }
 
