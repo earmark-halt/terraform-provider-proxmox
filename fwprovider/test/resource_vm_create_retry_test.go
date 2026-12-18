@@ -68,7 +68,7 @@ func TestAccResourceVMCreateNoWorkerUPID(t *testing.T) {
 					{
 						PreConfig:   func() { forceNoWorkerUPID(te) },
 						Config:      te.RenderConfig(tt.config),
-						ExpectError: regexp.MustCompile(`(?s)got\s+no\s+worker\s+upid.*qm\s+unlock\s+` + fmt.Sprint(vmID)),
+						ExpectError: regexp.MustCompile(`(?s)got\s+no\s+worker\s+upid.*locked\s+config\s+for\s+VM\s+` + fmt.Sprint(vmID)),
 					},
 					{
 						PreConfig: func() { te.ExecuteNodeCommands([]string{stopNoWorkerUPID, cleanup}) },

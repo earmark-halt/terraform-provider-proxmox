@@ -12,18 +12,21 @@
 package test
 
 import (
-	"context"
+	"encoding/json"
 	"fmt"
-	"strconv"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
-	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/stretchr/testify/require"
 
 	"github.com/bpg/terraform-provider-proxmox/utils"
 )
 
-func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
+func TestAccResourceVMCloneDoesNotReplayFailedWorker(t *testing.T) {
 	const template = `
 	resource "proxmox_virtual_environment_vm" "template" {
 		node_name = "{{.NodeName}}"
@@ -40,10 +43,8 @@ func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
 	`
 
 	tests := []struct {
-		name     string
-		clone    string
-		resource string
-		vmIDAttr string
+		name  string
+		clone string
 	}{
 		{
 			name: "sdk vm",
@@ -59,8 +60,6 @@ func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
 					retries = 3
 				}
 			}`,
-			resource: "proxmox_virtual_environment_vm.clone",
-			vmIDAttr: "vm_id",
 		},
 		{
 			name: "framework cloned vm",
@@ -76,13 +75,11 @@ func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
 					retries      = 3
 				}
 			}`,
-			resource: "proxmox_cloned_vm.clone",
-			vmIDAttr: "id",
 		},
 	}
 
 	// Non-shared storage is locked with lock_file, shared storage with a cluster-wide cfs_lock. Each lock is held longer
-	// than PVE's 10s lock timeout, so the first clone task fails on it and only a retried task can succeed.
+	// than PVE's 10s lock timeout. The clone worker has started, so the client must not submit a second clone.
 	storages := []struct {
 		name        string
 		datastoreID string
@@ -109,6 +106,9 @@ func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
 				}
 
 				te := InitEnvironment(t)
+				receipts := t.TempDir()
+				require.NoError(t, os.Chmod(receipts, 0o700))
+				t.Setenv("PROXMOX_VE_TASK_DIR", receipts)
 				te.AddTemplateVars(map[string]any{"DatastoreID": st.datastoreID})
 
 				resource.Test(t, resource.TestCase{
@@ -124,32 +124,44 @@ func TestAccResourceVMCloneRetryOnStorageLock(t *testing.T) {
 									"sleep 1",
 								})
 							},
-							Config: te.RenderConfig(template + tt.clone),
-							Check: func(s *terraform.State) error {
-								rs, ok := s.RootModule().Resources[tt.resource]
-								if !ok {
-									return fmt.Errorf("resource %s not found", tt.resource)
-								}
-
-								vmID, err := strconv.Atoi(rs.Primary.Attributes[tt.vmIDAttr])
-								if err != nil {
-									return fmt.Errorf("failed to parse VM ID: %w", err)
-								}
-
-								vmConfig, err := te.NodeClient().VM(vmID).GetVM(context.Background())
-								if err != nil {
-									return fmt.Errorf("failed to get VM %d config: %w", vmID, err)
-								}
-
-								if vmConfig.StorageDevices["scsi0"] == nil {
-									return fmt.Errorf("cloned VM %d has no scsi0 disk", vmID)
-								}
-
-								return nil
-							},
+							Config:      te.RenderConfig(template + tt.clone),
+							ExpectError: regexp.MustCompile(`(?is)lock.*timeout|timeout.*lock`),
 						},
+						{Config: te.RenderConfig(template), PlanOnly: true},
 					},
 				})
+
+				entries, err := os.ReadDir(receipts)
+				require.NoError(t, err)
+
+				clones := 0
+
+				for _, entry := range entries {
+					data, err := os.ReadFile(filepath.Join(receipts, entry.Name()))
+					require.NoError(t, err)
+
+					var result struct {
+						Operation string `json:"operation"`
+						UPID      string `json:"upid"`
+					}
+
+					parts := strings.Split(strings.TrimSpace(string(data)), "\n")
+					require.Len(t, parts, 2)
+					require.NoError(t, json.Unmarshal([]byte(parts[1]), &result))
+
+					if result.Operation == "clone" {
+						clones++
+
+						require.Contains(t, result.UPID, ":qmclone:")
+
+						status, err := te.NodeClient().Tasks().GetTaskStatus(t.Context(), result.UPID)
+						require.NoError(t, err)
+						require.Equal(t, "stopped", status.Status)
+						require.NotEqual(t, "OK", status.ExitCode)
+					}
+				}
+
+				require.Equal(t, 1, clones)
 			})
 		}
 	}

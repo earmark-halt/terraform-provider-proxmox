@@ -13,6 +13,7 @@ package test
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -86,6 +87,53 @@ func TestAccResourceVMGeneration(t *testing.T) {
 							return nil
 						},
 					},
+				},
+			})
+		})
+	}
+}
+
+// Both resources target a disposable ID that belongs to the control VM.
+// No create or deletion of the conflicting resource should reach PVE.
+func TestAccResourceVMOccupiedID(t *testing.T) {
+	t.Parallel()
+
+	const control = `
+        resource "proxmox_virtual_environment_vm" "control" {
+          node_name = "{{.NodeName}}"
+          name = "test-control"
+          started = false
+          on_boot = false
+        }
+    `
+
+	for _, typ := range []string{"proxmox_virtual_environment_vm", "proxmox_vm"} {
+		t.Run(typ, func(t *testing.T) {
+			t.Parallel()
+
+			te := InitEnvironment(t)
+
+			field := "id"
+			if typ == "proxmox_virtual_environment_vm" {
+				field = "vm_id"
+			}
+
+			conflict := fmt.Sprintf(`
+                resource "%s" "conflict" {
+                  node_name = "{{.NodeName}}"
+                  name = "test-conflict"
+                  %s = proxmox_virtual_environment_vm.control.vm_id
+                }
+            `, typ, field)
+			resource.Test(t, resource.TestCase{
+				ProtoV6ProviderFactories: te.AccProviders,
+				Steps: []resource.TestStep{
+					{Config: te.RenderConfig(control)},
+					{
+						Config:      te.RenderConfig(control + conflict),
+						ExpectError: regexp.MustCompile(`(?i)cannot\s+confirm\s+VM\s+ID\s+[0-9]+\s+is\s+free`),
+					},
+					{Config: te.RenderConfig(control), PlanOnly: true},
 				},
 			})
 		})
