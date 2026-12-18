@@ -77,4 +77,5 @@ func TestAccResourceVMCreateResponseLost(t *testing.T) {
 
 	require.ErrorContains(t, result.Err(), "lost response")
 	require.Equal(t, 1, transport.posts)
+	require.Empty(t, result.UPID(), "an unobserved response has no known task ID")
 }
