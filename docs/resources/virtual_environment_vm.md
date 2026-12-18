@@ -671,6 +671,11 @@ target before either operation. With older state, save the refresh using
 `apply -refresh-only` before updating or deleting a VM. A generation ID does not
 prove ownership and cannot detect reuse when the ID is disabled or copied.
 
+If a previously managed EFI disk or TPM disappears from the VM configuration,
+refresh and update fail. Recover the original volume and check its contents.
+The presence of a device in the configuration cannot establish that its
+contents are unchanged. Check volume identities and guest state independently.
+
 ## Qemu guest agent
 
 Qemu-guest-agent is an application which can be installed inside guest VM, see

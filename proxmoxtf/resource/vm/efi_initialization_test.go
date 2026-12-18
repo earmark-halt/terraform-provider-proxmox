@@ -37,3 +37,18 @@ func TestInitializeEFIDisk(t *testing.T) {
 	require.Equal(t, "/tmp/vars.raw", *disk.ImportFrom)
 	require.Equal(t, "2023k", *disk.MSCert)
 }
+
+func TestCheckManagedFirmware(t *testing.T) {
+	t.Parallel()
+
+	cfg := &vms.GetResponseData{}
+	existing := []any{map[string]any{"datastore_id": "local-lvm"}}
+
+	require.NoError(t, checkManagedFirmware(cfg, nil, nil))
+	require.ErrorContains(t, checkManagedFirmware(cfg, existing, nil), "EFI disk is missing")
+	require.ErrorContains(t, checkManagedFirmware(cfg, nil, existing), "TPM state is missing")
+	cfg.EFIDisk = &vms.CustomEFIDisk{FileVolume: "local-lvm:vm-100-disk-0"}
+	require.ErrorContains(t, checkManagedFirmware(cfg, existing, existing), "TPM state is missing")
+	cfg.TPMState = &vms.CustomTPMState{FileVolume: "local-lvm:vm-100-disk-1"}
+	require.NoError(t, checkManagedFirmware(cfg, existing, existing))
+}

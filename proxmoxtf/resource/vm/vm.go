@@ -4400,6 +4400,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 		return diag.FromErr(err)
 	}
 
+	if err := checkManagedFirmware(vmConfig, d.Get(mkEFIDisk), d.Get(mkTPMState)); err != nil {
+		return diag.FromErr(err)
+	}
+
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
@@ -6272,6 +6276,13 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	vmConfig, e := vmAPI.GetVMForWrite(ctx, generation)
 	if e != nil {
 		return diag.FromErr(e)
+	}
+
+	oldEFI, _ := d.GetChange(mkEFIDisk)
+
+	oldTPM, _ := d.GetChange(mkTPMState)
+	if err := checkManagedFirmware(vmConfig, oldEFI, oldTPM); err != nil {
+		return diag.FromErr(err)
 	}
 
 	e = vmUpdatePool(ctx, d, client.Pool(), vmID)
