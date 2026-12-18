@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -115,6 +117,36 @@ func (r *taskReceipt) begin(dir string) (*os.File, error) {
 	return f, nil
 }
 
+// A clone or migration runs on the source. For HA-managed guests PVE
+// may return a high-availability worker instead of the local QEMU worker.
+func (r *taskReceipt) matches(id tasks.TaskID) bool {
+	node, vmid := r.Node, r.VMID
+	if r.SourceVMID != 0 {
+		node, vmid = r.SourceNode, r.SourceVMID
+	}
+
+	kinds := map[string][]string{
+		"create":   {"qmcreate", "qmrestore"},
+		"clone":    {"qmclone"},
+		"update":   {"qmconfig"},
+		"start":    {"qmstart", "hastart"},
+		"shutdown": {"qmshutdown", "hastop"},
+		"stop":     {"qmstop", "hastop"},
+		"reboot":   {"qmreboot"},
+		"delete":   {"qmdestroy"},
+		"template": {"qmtemplate"},
+		"migrate":  {"qmigrate", "hamigrate"},
+	}
+
+	allowed, known := kinds[r.Operation]
+	if !known {
+		// Disk operations can have a compound worker ID.
+		return id.NodeName == node
+	}
+
+	return id.NodeName == node && id.ID == strconv.Itoa(vmid) && slices.Contains(allowed, id.Type)
+}
+
 func (r *taskReceipt) response(id *string, requestErr error) error {
 	r.Status = "unknown"
 
@@ -132,11 +164,17 @@ func (r *taskReceipt) response(id *string, requestErr error) error {
 
 	parsed, err := tasks.ParseTaskID(*id)
 	if err != nil || !strings.HasSuffix(*id, ":") || strings.ContainsAny(*id, "\r\n\t /") ||
-		strings.Count(*id, ":") != 8 || !strings.Contains(parsed.User, "@") {
+		strings.Count(*id, ":") != 8 || !strings.Contains(parsed.User, "@") || strings.Contains(parsed.User, "=") {
 		return errors.New("invalid VM task identifier in response, verify the target before retrying")
 	}
 
-	r.Status, r.UPID = "accepted", id
+	r.UPID = id
+	if !r.matches(parsed) {
+		r.Status = "mismatch"
+		return errors.New("VM task response does not match the request. Verify the original worker and the target")
+	}
+
+	r.Status = "accepted"
 
 	return nil
 }

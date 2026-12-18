@@ -22,13 +22,14 @@ Each `<request_id>.jsonl` file has mode `0600`. Each line is a JSON object. The 
 | `node`, `vmid`               | Target VM                                                                                                                    |
 | `source_node`, `source_vmid` | Source of a clone or migration                                                                                               |
 | `operation`                  | `create`, `clone`, `update`, `start`, `shutdown`, `stop`, `reboot`, `delete`, `template`, `resize`, `move_disk` or `migrate` |
-| `status`                     | `pending`, `accepted`, `no_upid` or `unknown`                                                                                |
+| `status`                     | `pending`, `accepted`, `mismatch`, `no_upid` or `unknown`                                                                    |
 | `upid`                       | Original task identifier from response `data`, or JSON null                                                                  |
 
 A resource may dispatch several operations. Match its type, node and explicit VM ID to the saved plan. The provider protocol does not supply the full HCL instance address. Keep each directory specific to one cluster and run. For clones, match the task against the **source** and verify the destination independently.
 
 - `pending` records intent. It cannot establish whether the write reached PVE.
 - `accepted` identifies a worker. Look up that exact identifier on its node and check the task identity, principal, final status and exit code. Verify the target configuration independently, including pending changes. A failed worker still has its original identifier.
+- `mismatch` preserves a well-formed response for a different worker and stops the operation before polling. When receipts are enabled, the provider checks the worker type, node and VM ID for VM operations. For disk moves and resizes it checks only the node because the worker ID can include disk addresses. Check the authenticated principal and full target independently.
 - `no_upid` records a successful response with no worker ID, such as a config update completed within `background_delay`. Inspect the resulting configuration.
 - `unknown` gives no evidence of acceptance. A failed dispatch or a missing required ID can leave this result even when a VM exists.
 

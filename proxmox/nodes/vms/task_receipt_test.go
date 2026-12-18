@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -144,4 +145,24 @@ func TestConcurrentTaskReceipts(t *testing.T) {
 		assert.Equal(t, "pending", r.Status)
 		assert.Equal(t, r.RequestID+".jsonl", e.Name())
 	}
+}
+
+func TestTaskReceiptIdentity(t *testing.T) {
+	t.Parallel()
+
+	for _, other := range []string{
+		strings.Replace(receiptID, ":100:", ":101:", 1),
+		strings.Replace(receiptID, "qmcreate", "qmstart", 1),
+		strings.Replace(receiptID, "node-a", "node-b", 1),
+	} {
+		r := taskReceipt{Operation: "create", Node: "node-a", VMID: 100}
+		require.Error(t, r.response(&other, nil))
+		require.Equal(t, "mismatch", r.Status)
+		require.Equal(t, &other, r.UPID)
+	}
+
+	clone := taskReceipt{Operation: "clone", Node: "node-b", VMID: 101, SourceNode: "node-a", SourceVMID: 100}
+	id := strings.Replace(receiptID, "qmcreate", "qmclone", 1)
+	require.NoError(t, clone.response(&id, nil))
+	require.Equal(t, "accepted", clone.Status)
 }
