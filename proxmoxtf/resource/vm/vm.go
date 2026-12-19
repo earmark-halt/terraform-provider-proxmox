@@ -321,6 +321,7 @@ const (
 	mkVMID                             = "vm_id"
 	mkSCSIHardware                     = "scsi_hardware"
 	mkHookScriptFileID                 = "hook_script_file_id"
+	mkStrictStart                      = "strict_start"
 	mkStrictShutdown                   = "strict_shutdown"
 	mkStopOnDestroy                    = "stop_on_destroy"
 	mkPurgeOnDestroy                   = "purge_on_destroy"
@@ -1724,6 +1725,12 @@ func VM() *schema.Resource {
 			Optional:    true,
 			Default:     dvHookScript,
 		},
+		mkStrictStart: {
+			Type:        schema.TypeBool,
+			Description: "Require a verified, single-dispatch qmstart for a stopped VM",
+			Optional:    true,
+			Default:     false,
+		},
 		mkStrictShutdown: {
 			Type:        schema.TypeBool,
 			Description: "Require a responsive QEMU agent and a verified graceful shutdown before offline changes or deletion",
@@ -1995,6 +2002,10 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
+	if strictStart(d) && d.Get(mkRebootAfterCreation) == true {
+		return diag.Errorf("strict_start requires reboot=false")
+	}
+
 	if strictShutdown(d) && (d.Get(mkRebootAfterCreation).(bool) || d.Get(mkStopOnDestroy).(bool)) {
 		return diag.Errorf("strict_shutdown requires reboot and stop_on_destroy to be false")
 	}
@@ -2125,6 +2136,10 @@ func vmStop(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag
 }
 
 type vmPowerTracker struct {
+	startDeadline   time.Time
+	startSubject    string
+	startGeneration string
+
 	// VM was stopped during the update by the provider
 	stoppedByProvider bool
 	// reboot_after_update warning was already emitted for this operation
@@ -2176,6 +2191,10 @@ func (t *vmPowerTracker) EnsureStopped(ctx context.Context, vmAPI *vms.Client, d
 func (t *vmPowerTracker) EnsureRunning(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag.Diagnostics {
 	if err := checkShutdownFence(d, vmAPI.VMID); err != nil {
 		return diag.FromErr(err)
+	}
+
+	if strictStart(d) {
+		return diag.FromErr(t.startOnce(ctx, vmAPI, d))
 	}
 
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
@@ -2377,6 +2396,11 @@ func vmFinalizePowerState(
 		}
 
 		return diags
+	}
+
+	// Do not let a concurrent start turn the requested transition into a no-op.
+	if strictStart(d) && startedDesired && (startedChanged || power.stoppedByProvider) {
+		return power.EnsureRunning(ctx, vmAPI, d)
 	}
 
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
@@ -3614,7 +3638,7 @@ func vmCreateStart(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 
 	vmAPI := client.Node(nodeName).VM(vmID)
 
-	power := &vmPowerTracker{}
+	power := &vmPowerTracker{startSubject: config.TaskSubject()}
 	var createDiags diag.Diagnostics
 
 	// Start the virtual machine and wait for it to reach a running state before continuing.
@@ -3630,7 +3654,7 @@ func vmCreateStart(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		}
 	}
 
-	createDiags = append(createDiags, vmRead(ctx, d, m)...)
+	createDiags = append(createDiags, power.readAfterPower(ctx, vmAPI, d, m)...)
 
 	return createDiags
 }
@@ -4473,6 +4497,11 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	// Refresh must not silently adopt a first boot performed by another actor.
+	if strictStart(d) && d.Get(mkStarted) == false && vmStatus.Status == "running" {
+		return diag.Errorf("strict_start observed an unexpected running VM. Verify ownership and boot history before continuing")
 	}
 
 	if err := d.Set(mkGenerationID, vmConfig.VMGenerationID); err != nil {
@@ -6307,12 +6336,25 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	// An error must not commit a requested false-to-true transition. Otherwise a
+	// fresh plan could adopt a concurrent boot without a verified qmstart.
+	starting := strictStart(d) && d.HasChange(mkStarted) && d.Get(mkStarted) == true
+
+	diags := vmApplyUpdate(ctx, d, m)
+	if starting && diags.HasError() {
+		d.Partial(true)
+	}
+
+	return diags
+}
+
+func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
 		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
 	}
 
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
-	if strictShutdown(d) {
+	if strictShutdown(d) || strictStart(d) {
 		ctx = api.WithoutReadRetries(ctx)
 	}
 
@@ -6333,7 +6375,7 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		return diag.FromErr(e)
 	}
 
-	power := &vmPowerTracker{}
+	power := &vmPowerTracker{startSubject: config.TaskSubject()}
 
 	if nodeNameChanged {
 		oldNodeNameValue, _ := d.GetChange(mkNodeName)
@@ -6359,6 +6401,10 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	// Establish the offline boundary before pool, migration, disk or config writes.
 	if err := checkShutdownFence(d, vmID); err != nil {
 		return diag.FromErr(err)
+	}
+
+	if strictStart(d) && d.Get(mkStarted) == true && d.HasChange(mkStrictStart) && d.Get(mkStrictStart) == true && !d.HasChange(mkStarted) {
+		return diag.Errorf("enable strict_start while the VM is stopped")
 	}
 
 	if strictShutdown(d) {
@@ -7363,7 +7409,7 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		return updateDiags
 	}
 
-	updateDiags = append(updateDiags, vmRead(ctx, d, m)...)
+	updateDiags = append(updateDiags, power.readAfterPower(ctx, vmAPI, d, m)...)
 
 	return updateDiags
 }

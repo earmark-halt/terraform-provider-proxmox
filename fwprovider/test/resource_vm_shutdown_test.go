@@ -230,6 +230,8 @@ func TestAccResourceVMStrictShutdown(t *testing.T) {
 resource "proxmox_virtual_environment_vm" "strict" {
   node_name = "{{.NodeName}}"
   strict_shutdown = true
+  strict_start = true
+  on_boot = false
   started = %t
   agent {
     enabled = true
@@ -247,8 +249,14 @@ resource "proxmox_virtual_environment_vm" "strict" {
 	since := time.Now().Unix()
 	var id string
 	resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: te.AccProviders, Steps: []resource.TestStep{
-		{Config: config(true), Check: func(s *terraform.State) error {
+		{Config: config(false), Check: func(s *terraform.State) error {
 			id = s.RootModule().Resources[name].Primary.ID
+			return resource.TestCheckResourceAttr(name, "started", "false")(s)
+		}},
+		{Config: config(true), Check: func(s *terraform.State) error {
+			if s.RootModule().Resources[name].Primary.ID != id {
+				return fmt.Errorf("VM replaced at start")
+			}
 			n, err := strconv.Atoi(id)
 			if err != nil {
 				return err
@@ -257,6 +265,7 @@ resource "proxmox_virtual_environment_vm" "strict" {
 			defer cancel()
 			return te.NodeClient().VM(n).WaitForAgentReady(ctx)
 		}},
+		{Config: config(true), PlanOnly: true},
 		{Config: config(false), Check: func(s *terraform.State) error {
 			if s.RootModule().Resources[name].Primary.ID != id {
 				return fmt.Errorf("VM replaced")

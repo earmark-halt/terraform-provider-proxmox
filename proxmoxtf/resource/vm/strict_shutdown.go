@@ -30,13 +30,13 @@ func strictShutdown(d *schema.ResourceData) bool {
 }
 
 func onlyShutdownPolicyChanged(d *schema.ResourceData) bool {
-	if !d.HasChanges(mkStrictShutdown, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate) {
+	if !d.HasChanges(mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate) {
 		return false
 	}
 
 	for key := range VM().Schema {
 		switch key {
-		case mkStrictShutdown, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate:
+		case mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate:
 			continue
 		default:
 			if d.HasChange(key) {
@@ -66,7 +66,7 @@ func privateShutdownDir(key string) (string, error) {
 
 	info, err := os.Lstat(filepath.Clean(path))
 	if !filepath.IsAbs(path) || err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		return "", fmt.Errorf("strict_shutdown requires a private %s directory (absolute, 0700)", key)
+		return "", fmt.Errorf("strict power operations require a private %s directory (absolute, 0700)", key)
 	}
 
 	resolved, err := filepath.EvalSymlinks(path)
@@ -79,12 +79,12 @@ func privateShutdownDir(key string) (string, error) {
 
 // Receipts rotate per run. The exclusion directory must survive those rotations.
 func checkShutdownFence(d *schema.ResourceData, id int) error {
-	strict := strictShutdown(d)
+	strict := strictShutdown(d) || strictStart(d)
 	if !strict && os.Getenv(shutdownDir) == "" {
 		return nil
 	}
 
-	if strict && d.Get(mkStopOnDestroy) == true {
+	if strictShutdown(d) && d.Get(mkStopOnDestroy) == true {
 		return errors.New("strict_shutdown conflicts with stop_on_destroy")
 	}
 
@@ -101,8 +101,12 @@ func checkShutdownFence(d *schema.ResourceData, id int) error {
 
 		sep := string(filepath.Separator)
 		if dir == receipts || strings.HasPrefix(dir, receipts+sep) || strings.HasPrefix(receipts, dir+sep) {
-			return errors.New("shutdown protection and task receipts require separate, non-nested directories")
+			return errors.New("power guards and task receipts require separate, non-nested directories")
 		}
+	}
+
+	if _, err := os.Lstat(startFence(id)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unresolved strict start. Reconcile the original task and VM before any further operation")
 	}
 
 	if _, err := os.Lstat(mediaFence(id)); !errors.Is(err, os.ErrNotExist) {

@@ -455,6 +455,28 @@ func (c *Client) ShutdownVMAsync(ctx context.Context, d *ShutdownRequestBody) (*
 	return resBody.Data, nil
 }
 
+// StartVMChecked bypasses the idempotent StartVMAsync path. A lost
+// response, "already running" and a worker start error are all terminal.
+// The caller holds the durable guard and verifies the resulting VM state.
+func (c *Client) StartVMChecked(ctx context.Context, seconds int, subject string) error {
+	if !validWorkerSubject(subject) || os.Getenv("PROXMOX_VE_TASK_DIR") == "" {
+		return errors.New("strict_start requires a known task subject and private receipts")
+	}
+
+	body := &StartRequestBody{TimeoutSeconds: &seconds}
+
+	response := &StartResponseBody{}
+	if err := c.requestTask(ctx, "start", http.MethodPost, c.ExpandPath("status/start"), body, response, &response.Data); err != nil {
+		return errors.New("strict_start dispatch unconfirmed. Reconcile the original start receipt before continuing")
+	}
+
+	if response.Data == nil || *response.Data == "" {
+		return errors.New("strict_start missing qmstart UPID")
+	}
+
+	return c.waitForVMWorker(ctx, *response.Data, subject, "qmstart")
+}
+
 // StartVM starts a virtual machine.
 // The returned TaskResult carries any warnings from the task log, or an error if the dispatch or task fails.
 func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {

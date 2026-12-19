@@ -591,6 +591,7 @@ output "ubuntu_vm_public_key" {
     from `false` to `true` converts an existing VM to a template in place.
     Converting a template back to a regular VM is not supported (defaults to
     `false`).
+- `strict_start` - (Optional) Verify a single VM start request and its original task (defaults to `false`). See [Strict start](#strict-start).
 - `strict_shutdown` - (Optional) Require verified guest-agent shutdown for running VMs before offline updates and deletion (defaults to `false`). See [Strict shutdown](#strict-shutdown).
 - `stop_on_destroy` - (Optional) Whether to stop rather than shutdown on VM destroy (defaults to `false`)
 - `purge_on_destroy` - (Optional) Whether to purge the VM from backup configurations on destroy (defaults to `true`)
@@ -729,6 +730,36 @@ review a dry run of state removal for the exact resource instance, retain
 the backend lock during removal and review a fresh plan before resuming.
 Retire an unresolved guard only after reconciliation. A replacement VM
 requires separate ownership verification.
+
+## Strict start
+
+For a controlled first boot, set `strict_start = true`, `started = false`,
+`on_boot = false` and `reboot = false`. Apply and verify the stopped VM.
+Then set only `started = true` and apply again. The same start checks apply
+when creating a VM with `started = true`. Enable the policy on a stopped
+VM before using it with an existing state. Import cannot prove a past boot.
+The policy defaults to false and is independent of `strict_shutdown`.
+
+Use one writer per VM and the two private directories described under
+[Strict shutdown](#strict-shutdown). Keep `PROXMOX_VE_SHUTDOWN_DIR` stable
+per cluster, even across process restarts and recovery. Use a new
+`PROXMOX_VE_TASK_DIR` per run and retain earlier receipts privately.
+
+The provider requires the expected generation and a stopped, unlocked VM
+outside HA. It sends one start request. A missing UPID, an already running
+response or a worker dispatch error cannot establish success. It verifies
+the original `qmstart` task, node, VMID and full API principal on each poll,
+including separate user and token fields. It requires terminal `stopped`
+with `exitstatus = OK` and a fresh running status for the same generation
+within `timeout_start_vm`. This verifies the VM power state. Guest boot,
+media selection and application readiness need separate checks.
+
+If `start-<vmid>.pending` remains, stop automation and prevent ID reuse.
+Reconcile the original receipt, task identity, outcome, VM generation and
+actual power state independently. Never infer success from another task or
+from a running VM alone. Retire the marker only after reconciliation.
+Recreating the guard directory or using a different directory defeats this
+protection. Unrelated external starts and HA actions are outside its scope.
 
 ## Strict shutdown
 
