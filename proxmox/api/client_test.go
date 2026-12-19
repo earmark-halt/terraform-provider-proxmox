@@ -139,3 +139,54 @@ func TestNewConnectionExpiresIdleConnectionsBeforePveproxy(t *testing.T) {
 	require.Positive(t, transport.IdleConnTimeout)
 	require.Less(t, transport.IdleConnTimeout, 5*time.Second)
 }
+
+func TestStrictShutdownTaskSubject(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		creds Credentials
+		want  string
+	}{
+		{Credentials{UserCredentials: &UserCredentials{Username: "sample@pve"}}, "sample@pve"},
+		{Credentials{UserCredentials: &UserCredentials{Username: "sample@pve!worker"}}, ""},
+		{Credentials{TicketCredentials: &TicketCredentials{AuthTicket: "PVE:sample@pve!worker:0::"}}, ""},
+		{Credentials{TicketCredentials: &TicketCredentials{AuthTicket: "PVE:sample@pve:0::"}}, "sample@pve"},
+		{Credentials{TokenCredentials: &TokenCredentials{APIToken: "sample@pve!worker="}}, "sample@pve!worker"},
+	} {
+		c, err := NewClient(tc.creds, &Connection{})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, c.(*client).TaskSubject())
+	}
+}
+
+func TestStrictShutdownReadFailureIsTerminal(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	c := &client{auth: dummyAuthenticator{}, conn: &Connection{endpoint: "https://example.invalid", httpClient: newTestClient(func(req *http.Request) *http.Response {
+		calls++
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader("{}")), Request: req}
+	})}}
+	require.Error(t, c.DoRequest(WithoutReadRetries(t.Context()), http.MethodGet, "status", nil, nil))
+	require.Equal(t, 1, calls)
+}
+
+func TestScopedDeleteAuditDiagnostic(t *testing.T) {
+	t.Parallel()
+
+	const denial = "Permission check failed (/vms/101, VM.Audit)"
+	for _, tc := range []struct{ status, message string }{
+		{"403 Forbidden", "Forbidden (" + denial + ")"},
+		{"403 " + denial, denial},
+	} {
+		response := &http.Response{
+			StatusCode: http.StatusForbidden, Status: tc.status,
+			Body: io.NopCloser(strings.NewReader(`{"data":null,"message":"Permission check failed (/vms/101, VM.Audit)\n"}`)),
+		}
+		err := validateResponseCode(response)
+		var failure *HTTPError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusForbidden, failure.Code)
+		require.Equal(t, tc.message, failure.Message)
+	}
+}

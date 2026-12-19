@@ -45,6 +45,12 @@ func (r TaskResult) UPID() string {
 	return r.upid
 }
 
+// WithUPID retains the original worker identity for a caller-verified task.
+func (r TaskResult) WithUPID(upid string) TaskResult {
+	r.upid = upid
+	return r
+}
+
 // WithError returns a copy with a new error, retaining the task identity
 // and any warnings across follow-up checks.
 func (r TaskResult) WithError(err error) TaskResult {

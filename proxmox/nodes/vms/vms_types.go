@@ -61,6 +61,7 @@ type CloneRequestBody struct {
 
 // CreateRequestBody contains the data for a virtual machine create request.
 type CreateRequestBody struct {
+	Digest               *string                        `json:"digest,omitempty"             url:"digest,omitempty"`
 	ACPI                 *types.CustomBool              `json:"acpi,omitempty"               url:"acpi,omitempty,int"`
 	Agent                *CustomAgent                   `json:"agent,omitempty"              url:"agent,omitempty"`
 	AMDSEV               *CustomAMDSEV                  `json:"amd-sev,omitempty"            url:"amd-sev,omitempty"`
@@ -217,6 +218,7 @@ type GetResponseBody struct {
 
 // GetResponseData contains the data from an virtual machine get response.
 type GetResponseData struct {
+	Digest               *string                         `json:"digest,omitempty"`
 	ACPI                 *types.CustomBool               `json:"acpi,omitempty"`
 	Agent                *CustomAgent                    `json:"agent,omitempty"`
 	AMDSEV               *CustomAMDSEV                   `json:"amd-sev,omitempty"`

@@ -122,7 +122,13 @@ func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.D
 	creds, err = api.NewCredentials(username, password, otp, apiToken, authTicket, csrfPreventionToken)
 	diags = append(diags, diag.FromErr(err)...)
 
-	conn, err = api.NewConnectionWithCA(endpoint, insecure, minTLS, apiHeaders, caFile)
+	raw := d.GetRawConfig()
+	if !raw.IsNull() && raw.Type().IsObjectType() && raw.Type().HasAttribute(mkProviderRequireHybrid) &&
+		!raw.GetAttr(mkProviderRequireHybrid).IsKnown() {
+		return nil, diag.Errorf("require_x25519mlkem768 must be known before connecting")
+	}
+
+	conn, err = api.NewConnectionWithTLS(endpoint, insecure, minTLS, apiHeaders, caFile, d.Get(mkProviderRequireHybrid).(bool))
 	diags = append(diags, diag.FromErr(err)...)
 
 	if diags.HasError() {

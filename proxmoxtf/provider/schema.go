@@ -18,6 +18,7 @@ const (
 	mkProviderAPIHeaders           = "api_headers"
 	mkProviderCAFile               = "ca_file"
 	mkProviderInsecure             = "insecure"
+	mkProviderRequireHybrid        = "require_x25519mlkem768"
 	mkProviderMinTLS               = "min_tls"
 	mkProviderAuthTicket           = "auth_ticket"
 	mkProviderCSRFPreventionToken  = "csrf_prevention_token" // #nosec G101
@@ -77,6 +78,11 @@ func createSchema() map[string]*schema.Schema {
 			Type:        schema.TypeBool,
 			Optional:    true,
 			Description: "Whether to skip the TLS verification step.",
+		},
+		mkProviderRequireHybrid: {
+			Type:        schema.TypeBool,
+			Optional:    true,
+			Description: "Require TLS 1.3 with X25519MLKEM768 and certificate verification for API calls. Disabled by default.",
 		},
 		mkProviderMinTLS: {
 			Type:     schema.TypeString,

@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -213,4 +214,69 @@ func vmTaskCounts(te *Environment, vmID string, since int64) (map[string]int, er
 	}
 
 	return counts, nil
+}
+
+// Use an existing test image with a running guest agent. Keep the guard
+// directory available to the operator if the task outcome is uncertain.
+func TestAccResourceVMStrictShutdown(t *testing.T) {
+	image := os.Getenv("TEST_AGENT_IMAGE")
+	if image == "" || os.Getenv("PROXMOX_VE_SHUTDOWN_DIR") == "" || os.Getenv("PROXMOX_VE_TASK_DIR") == "" {
+		t.Skip("requires agent image and private shutdown and receipt directories")
+	}
+	te := InitEnvironment(t)
+	const name = "proxmox_virtual_environment_vm.strict"
+	config := func(started bool) string {
+		return te.RenderConfig(fmt.Sprintf(`
+resource "proxmox_virtual_environment_vm" "strict" {
+  node_name = "{{.NodeName}}"
+  strict_shutdown = true
+  started = %t
+  agent {
+    enabled = true
+    wait_for_ip { disabled = true }
+  }
+  memory { dedicated = 1024 }
+  disk {
+    interface = "scsi0"
+    datastore_id = "local-lvm"
+    file_id = %q
+    size = 20
+  }
+}`, started, image))
+	}
+	since := time.Now().Unix()
+	var id string
+	resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: te.AccProviders, Steps: []resource.TestStep{
+		{Config: config(true), Check: func(s *terraform.State) error {
+			id = s.RootModule().Resources[name].Primary.ID
+			n, err := strconv.Atoi(id)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+			defer cancel()
+			return te.NodeClient().VM(n).WaitForAgentReady(ctx)
+		}},
+		{Config: config(false), Check: func(s *terraform.State) error {
+			if s.RootModule().Resources[name].Primary.ID != id {
+				return fmt.Errorf("VM replaced")
+			}
+			n, err := strconv.Atoi(id)
+			if err != nil {
+				return err
+			}
+			st, err := te.NodeClient().VM(n).GetVMStatus(t.Context())
+			if err != nil {
+				return err
+			}
+			counts, err := vmTaskCounts(te, id, since)
+			if err != nil {
+				return err
+			}
+			if st.Status != "stopped" || counts["qmshutdown"] != 1 || counts["qmstart"] != 1 || counts["qmstop"]+counts["qmreboot"] != 0 {
+				return fmt.Errorf("unexpected status %s or tasks %v", st.Status, counts)
+			}
+			return nil
+		}},
+	}})
 }

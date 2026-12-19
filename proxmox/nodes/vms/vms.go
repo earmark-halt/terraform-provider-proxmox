@@ -127,6 +127,15 @@ func (c *Client) CreateVMAsync(ctx context.Context, d *CreateRequestBody) (*stri
 
 // DeleteVM deletes a virtual machine.
 func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDisks bool) tasks.TaskResult {
+	// Never redispatch a DELETE against a potentially reused ID after a lost response.
+	op := retry.NewTaskOperation("VM delete", retry.WithoutTaskRetry(), retry.WithRetryIf(lockRefused))
+
+	return c.Tasks().DoTask(ctx, op, func() (*string, error) {
+		return c.deleteVMOnce(ctx, purge, destroyUnreferencedDisks)
+	})
+}
+
+func (c *Client) deleteVMOnce(ctx context.Context, purge, destroyUnreferencedDisks bool) (*string, error) {
 	purgeValue := 0
 	if purge {
 		purgeValue = 1
@@ -137,24 +146,19 @@ func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDi
 		destroyUnreferencedDisksValue = 1
 	}
 
-	// Never redispatch a DELETE against a potentially reused ID after a lost response.
-	op := retry.NewTaskOperation("VM delete", retry.WithoutTaskRetry(), retry.WithRetryIf(lockRefused))
+	resBody := &DeleteResponseBody{}
+	path := fmt.Sprintf("?destroy-unreferenced-disks=%d&purge=%d", destroyUnreferencedDisksValue, purgeValue)
 
-	return c.Tasks().DoTask(ctx, op, func() (*string, error) {
-		resBody := &DeleteResponseBody{}
-		path := fmt.Sprintf("?destroy-unreferenced-disks=%d&purge=%d", destroyUnreferencedDisksValue, purgeValue)
+	err := c.requestTask(ctx, "delete", http.MethodDelete, c.ExpandPath(path), nil, resBody, &resBody.TaskID)
+	if err != nil {
+		return nil, fmt.Errorf("error deleting VM: %w", err)
+	}
 
-		err := c.requestTask(ctx, "delete", http.MethodDelete, c.ExpandPath(path), nil, resBody, &resBody.TaskID)
-		if err != nil {
-			return nil, fmt.Errorf("error deleting VM: %w", err)
-		}
+	if resBody.TaskID == nil || *resBody.TaskID == "" {
+		return nil, api.ErrNoDataObjectInResponse
+	}
 
-		if resBody.TaskID == nil || *resBody.TaskID == "" {
-			return nil, api.ErrNoDataObjectInResponse
-		}
-
-		return resBody.TaskID, nil
-	})
+	return resBody.TaskID, nil
 }
 
 // OwnsDisk reports whether the disk's volume belongs to this VM. Volume names that don't follow the

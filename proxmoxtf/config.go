@@ -47,6 +47,15 @@ func NewProviderConfiguration(
 	return cfg, nil
 }
 
+// TaskSubject returns an empty identity for clients without a known principal.
+func (c *ProviderConfiguration) TaskSubject() string {
+	if client, ok := c.apiClient.(interface{ TaskSubject() string }); ok {
+		return client.TaskSubject()
+	}
+
+	return ""
+}
+
 // GetClient returns the Proxmox API client.
 func (c *ProviderConfiguration) GetClient() (proxmox.Client, error) {
 	if c.apiClient == nil {

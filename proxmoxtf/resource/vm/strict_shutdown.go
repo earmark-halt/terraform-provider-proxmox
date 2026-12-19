@@ -1,0 +1,347 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+package resource
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+
+	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
+)
+
+// Keep the previous policy for the operation that removes it. In particular,
+// destroy reads the prior state and cannot rely on the new configuration.
+func strictShutdown(d *schema.ResourceData) bool {
+	old, _ := d.GetChange(mkStrictShutdown)
+	return old == true || d.Get(mkStrictShutdown) == true
+}
+
+func onlyShutdownPolicyChanged(d *schema.ResourceData) bool {
+	if !d.HasChanges(mkStrictShutdown, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate) {
+		return false
+	}
+
+	for key := range VM().Schema {
+		switch key {
+		case mkStrictShutdown, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate:
+			continue
+		default:
+			if d.HasChange(key) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+const shutdownDir = "PROXMOX_VE_SHUTDOWN_DIR"
+
+func shutdownFence(id int) string {
+	return filepath.Join(os.Getenv(shutdownDir), fmt.Sprintf("shutdown-%d.pending", id))
+}
+
+func deleteFence(id int) string {
+	return filepath.Join(os.Getenv(shutdownDir), fmt.Sprintf("delete-%d.pending", id))
+}
+
+func privateShutdownDir(key string) (string, error) {
+	path := os.Getenv(key)
+	if path != filepath.Clean(path) && path != filepath.Clean(path)+string(filepath.Separator) {
+		return "", fmt.Errorf("invalid %s directory path", key)
+	}
+
+	info, err := os.Lstat(filepath.Clean(path))
+	if !filepath.IsAbs(path) || err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return "", fmt.Errorf("strict_shutdown requires a private %s directory (absolute, 0700)", key)
+	}
+
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", key, err)
+	}
+
+	return resolved, nil
+}
+
+// Receipts rotate per run. The exclusion directory must survive those rotations.
+func checkShutdownFence(d *schema.ResourceData, id int) error {
+	strict := strictShutdown(d)
+	if !strict && os.Getenv(shutdownDir) == "" {
+		return nil
+	}
+
+	if strict && d.Get(mkStopOnDestroy) == true {
+		return errors.New("strict_shutdown conflicts with stop_on_destroy")
+	}
+
+	dir, err := privateShutdownDir(shutdownDir)
+	if err != nil {
+		return err
+	}
+
+	if strict {
+		receipts, err := privateShutdownDir("PROXMOX_VE_TASK_DIR")
+		if err != nil {
+			return err
+		}
+
+		sep := string(filepath.Separator)
+		if dir == receipts || strings.HasPrefix(dir, receipts+sep) || strings.HasPrefix(receipts, dir+sep) {
+			return errors.New("shutdown protection and task receipts require separate, non-nested directories")
+		}
+	}
+
+	if _, err := os.Lstat(mediaFence(id)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unresolved media change. Reconcile current and pending configuration before continuing")
+	}
+
+	if _, err := os.Lstat(deleteFence(id)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unresolved VM delete. Reconcile the original worker and VM before any further operation")
+	}
+
+	if _, err := os.Lstat(shutdownFence(id)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("unresolved strict shutdown. Reconcile the original receipt and VM before any further operation")
+	}
+
+	return nil
+}
+
+func syncShutdownDir() error {
+	dir, err := os.Open(os.Getenv(shutdownDir))
+	if err != nil {
+		return fmt.Errorf("open guard directory: %w", err)
+	}
+	defer dir.Close()
+
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync guard directory: %w", err)
+	}
+
+	return nil
+}
+
+func requireOffline(status *vms.GetStatusResponseData) error {
+	if status == nil || status.Status != "stopped" || (status.Lock != nil && *status.Lock != "") ||
+		(status.HA != nil && bool(status.HA.Managed)) || (status.PID != nil && *status.PID != 0) ||
+		(status.QMPStatus != nil && *status.QMPStatus != "stopped") {
+		return errors.New("strict shutdown requires a confirmed stopped, unlocked, unmanaged VM")
+	}
+
+	return nil
+}
+
+func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.ResourceData, deleting bool, subject string) error {
+	seconds := d.Get(mkTimeoutShutdownVM).(int)
+	if seconds <= 0 || int64(seconds) > (1<<63-1)/int64(time.Second) {
+		return errors.New("strict shutdown requires a positive, representable timeout")
+	}
+
+	ctx, cancel := context.WithTimeout(api.WithoutReadRetries(ctx), time.Duration(seconds)*time.Second)
+	defer cancel()
+
+	status, err := vm.GetVMStatus(ctx)
+	if err != nil {
+		return err
+	}
+
+	if status.Status == "stopped" {
+		return requireOffline(status)
+	}
+
+	if status.Status != "running" || (status.Lock != nil && *status.Lock != "") ||
+		(status.HA != nil && bool(status.HA.Managed)) ||
+		(status.QMPStatus != nil && *status.QMPStatus != "running") {
+		return errors.New("strict shutdown refused an unexpected power state, lock or HA-managed guest")
+	}
+
+	// Never turn an ordinary live edit into an unplanned power cycle.
+	if !deleting && d.Get(mkStarted) == true {
+		return errors.New("strict_shutdown requires started=false for changes to a running VM. Start it in a separate apply")
+	}
+
+	path := shutdownFence(vm.VMID)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return errors.New("cannot claim strict shutdown. Check for an unresolved attempt")
+	}
+
+	if err := syncShutdownDir(); err != nil {
+		return err
+	}
+
+	generation := d.Get(mkGenerationID).(string)
+
+	cfg, err := vm.GetVMForWrite(ctx, generation)
+	if err != nil {
+		return err
+	}
+	// The default config can contain pending values. Check the active
+	// configuration too, so enabling the agent in this plan cannot authorize ACPI.
+	current, err := strictActiveConfig(ctx, vm, generation)
+	if err != nil {
+		return err
+	}
+
+	if !isAgentConfigEnabled(cfg) || !isAgentConfigEnabled(current) ||
+		(status.AgentEnabled != nil && !bool(*status.AgentEnabled)) {
+		return errors.New("strict shutdown requires an enabled QEMU guest agent")
+	}
+
+	// Deliberately no deferred removal. An interrupted or ambiguous request
+	// must fence later updates, starts, replacements and deletes as well.
+	if err := vm.StrictShutdown(ctx, seconds, subject); err != nil {
+		return err
+	}
+
+	if _, err := vm.GetVMForWrite(ctx, generation); err != nil {
+		return err
+	}
+
+	status, err = vm.GetVMStatus(ctx)
+	if err != nil {
+		return err
+	}
+
+	if err := requireOffline(status); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("verify shutdown: %w", err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("cannot retire strict shutdown guard: %w", err)
+	}
+
+	return syncShutdownDir()
+}
+
+func strictActiveConfig(ctx context.Context, vm *vms.Client, generation string) (*vms.GetResponseData, error) {
+	current := &vms.GetResponseBody{}
+	if err := vm.DoRequest(ctx, http.MethodGet, vm.ExpandPath("config?current=1"), nil, current); err != nil || current.Data == nil {
+		return nil, errors.New("cannot verify active VM configuration")
+	}
+
+	if err := current.Data.CheckGeneration(generation); err != nil {
+		return nil, err
+	}
+
+	if generation == "" && current.Data.VMGenerationID != nil && *current.Data.VMGenerationID != "" {
+		return nil, errors.New("missing VM generation in state")
+	}
+
+	if current.Data.Lock != nil && *current.Data.Lock != "" {
+		return nil, errors.New("strict operation refused a locked guest")
+	}
+
+	return current.Data, nil
+}
+
+// A media swap cannot change drive topology or carry an unrelated update.
+func onlyMediaChanged(d *schema.ResourceData) bool {
+	if !d.HasChange(mkCDROM) || d.Get(mkStarted) != true {
+		return false
+	}
+
+	for key, field := range VM().Schema {
+		if key != mkCDROM && (!field.Computed || field.Optional) && d.HasChange(key) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData, cfg *vms.GetResponseData) error {
+	old, next := d.GetChange(mkCDROM)
+	before, _ := cdromFiles(old.([]any))
+
+	after, _ := cdromFiles(next.([]any))
+	if len(before) != len(after) || len(after) != len(next.([]any)) {
+		return errors.New("strict live media changes require unchanged CD-ROM interfaces")
+	}
+
+	status, err := vm.GetVMStatus(ctx)
+	if err != nil {
+		return err
+	}
+
+	if status.Status != "running" || (status.Lock != nil && *status.Lock != "") ||
+		(status.HA != nil && bool(status.HA.Managed)) || (status.QMPStatus != nil && *status.QMPStatus != "running") {
+		return errors.New("expected a running unmanaged installer")
+	}
+	generation := d.Get(mkGenerationID).(string)
+
+	active, err := strictActiveConfig(ctx, vm, generation)
+	if err != nil {
+		return err
+	}
+
+	for slot := range after {
+		if _, ok := before[slot]; !ok || !isOpticalDrive(cfg.StorageDevices[slot], vm.VMID) ||
+			!isOpticalDrive(active.StorageDevices[slot], vm.VMID) {
+			return errors.New("strict live media changes require existing optical drives")
+		}
+	}
+
+	state, err := verifiedMediaSwap(ctx, vm, d, status, before, after, next.([]any))
+	if err != nil {
+		return err
+	}
+
+	if err := d.Set(mkCDROM, state); err != nil {
+		return fmt.Errorf("store CD-ROM state: %w", err)
+	}
+
+	return nil
+}
+
+// Reserve the VMID immediately before dispatch. A lost response leaves the
+// marker in the existing persistent guard directory across receipt rotation.
+func prepareVMDelete(d *schema.ResourceData, id int, status *vms.GetStatusResponseData) error {
+	if strictShutdown(d) {
+		if err := requireOffline(status); err != nil {
+			return err
+		}
+	}
+
+	if err := checkShutdownFence(d, id); err != nil {
+		return err
+	}
+
+	if os.Getenv(shutdownDir) == "" {
+		return nil
+	}
+
+	if err := os.Mkdir(deleteFence(id), 0o700); err != nil {
+		return errors.New("cannot reserve VM delete")
+	}
+
+	return syncShutdownDir()
+}
+
+func finishVMDelete(id int) error {
+	if os.Getenv(shutdownDir) == "" {
+		return nil
+	}
+
+	if err := os.Remove(deleteFence(id)); err != nil {
+		return fmt.Errorf("retire VM delete guard: %w", err)
+	}
+
+	return syncShutdownDir()
+}

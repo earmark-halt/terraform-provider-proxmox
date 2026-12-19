@@ -92,6 +92,7 @@ type proxmoxProviderModel struct {
 	APIHeaders          types.Map    `tfsdk:"api_headers"`
 	CAFile              types.String `tfsdk:"ca_file"`
 	Insecure            types.Bool   `tfsdk:"insecure"`
+	RequireHybrid       types.Bool   `tfsdk:"require_x25519mlkem768"`
 	MinTLS              types.String `tfsdk:"min_tls"`
 	AuthTicket          types.String `tfsdk:"auth_ticket"`
 	CSRFPreventionToken types.String `tfsdk:"csrf_prevention_token"`
@@ -175,6 +176,10 @@ func (p *proxmoxProvider) Schema(_ context.Context, _ provider.SchemaRequest, re
 			},
 			"insecure": schema.BoolAttribute{
 				Description: "Whether to skip the TLS verification step.",
+				Optional:    true,
+			},
+			"require_x25519mlkem768": schema.BoolAttribute{
+				Description: "Require TLS 1.3 with X25519MLKEM768 and certificate verification for API calls. Disabled by default.",
 				Optional:    true,
 			},
 			"min_tls": schema.StringAttribute{
@@ -410,6 +415,13 @@ func (p *proxmoxProvider) Configure(
 		endpoint = cfg.Endpoint.ValueString()
 	}
 
+	if cfg.RequireHybrid.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("require_x25519mlkem768"), "Unknown TLS policy",
+			"require_x25519mlkem768 must be known before connecting.")
+
+		return
+	}
+
 	if cfg.CAFile.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root("ca_file"), "Unknown API Certificate File",
 			"The path to the API trust bundle must be known before connecting.")
@@ -489,12 +501,13 @@ func (p *proxmoxProvider) Configure(
 		)
 	}
 
-	conn, err := api.NewConnectionWithCA(
+	conn, err := api.NewConnectionWithTLS(
 		endpoint,
 		insecure,
 		minTLS,
 		apiHeaders,
 		caFile,
+		cfg.RequireHybrid.ValueBool(),
 	)
 	if err != nil {
 		resp.Diagnostics.AddError(

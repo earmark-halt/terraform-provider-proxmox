@@ -664,6 +664,10 @@ In addition to [generic provider arguments](https://developer.hashicorp.com/terr
   For a private CA, use a file from a trusted source. It replaces the system roots for this API connection only. The provider still
   verifies the server name. The file must be at most 4 MiB. Do not combine with `insecure = true`.
 - `insecure` - (Optional) Whether to skip the TLS verification step (can also be sourced from `PROXMOX_VE_INSECURE`). If omitted, defaults to `false`.
+- `require_x25519mlkem768` - (Optional) Require TLS 1.3 and the X25519MLKEM768 key exchange group on API connections.
+  Defaults to `false`. Requires certificate verification and `min_tls` set to `"1.3"` or omitted with its default.
+  A server offering only classical groups will fail the handshake before any HTTP request is sent.
+  This setting does not change certificate signature algorithms or SSH.
 - `min_tls` - (Optional) The minimum required TLS version for API calls (can also be sourced from `PROXMOX_VE_MIN_TLS`). Supported values: `1.0|1.1|1.2|1.3`. If omitted, defaults to `1.3`.
 - `api_headers` - (Optional) A map of additional HTTP headers to send with every Proxmox VE API request (can also be sourced from `PROXMOX_VE_API_HEADERS`). Intended for an authenticating reverse proxy in front of the API — see [Connecting through an authenticating reverse proxy](#connecting-through-an-authenticating-reverse-proxy). Headers managed by the provider or by its HTTP client (such as `Authorization`, `Cookie`, `CSRFPreventionToken`, `Content-Type` and `Accept-Encoding`) are rejected.
 

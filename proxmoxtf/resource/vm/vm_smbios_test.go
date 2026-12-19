@@ -33,11 +33,21 @@ func TestVMReadSMBIOSState(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		raw     map[string]any
-		pve     map[string]any
-		wantSKU *string // nil means the block is expected to be absent
+		name      string
+		importing bool
+		raw       map[string]any
+		pve       map[string]any
+		wantSKU   *string // nil means the block is expected to be absent
 	}{
+		{
+			name: "import reads a UUID-only block", importing: true, raw: map[string]any{}, pve: pveSMBIOS(""), wantSKU: new(""),
+		},
+		{
+			name: "ordinary refresh ignores unmanaged UUID", raw: map[string]any{}, pve: pveSMBIOS(""),
+		},
+		{
+			name: "import without SMBIOS", importing: true, raw: map[string]any{},
+		},
 		{
 			name:    "clone with configured block refreshes state from Proxmox when SKU is missing",
 			raw:     map[string]any{mkClone: cloneBlock, mkSMBIOS: configuredBlock},
@@ -80,7 +90,7 @@ func TestVMReadSMBIOSState(t *testing.T) {
 			d := schema.TestResourceDataRaw(t, VM().Schema, tt.raw)
 			clone := d.Get(mkClone).([]any)
 
-			diags := vmReadSMBIOSState(d, tt.pve, clone)
+			diags := vmReadSMBIOSState(d, tt.pve, clone, tt.importing)
 			require.False(t, diags.HasError(), "unexpected diagnostics: %v", diags)
 
 			got := d.Get(mkSMBIOS).([]any)
@@ -91,6 +101,7 @@ func TestVMReadSMBIOSState(t *testing.T) {
 			}
 
 			require.Len(t, got, 1)
+			require.Equal(t, tt.pve[mkSMBIOSUUID], got[0].(map[string]any)[mkSMBIOSUUID])
 			require.Equal(t, *tt.wantSKU, got[0].(map[string]any)[mkSMBIOSSKU])
 		})
 	}

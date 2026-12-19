@@ -14,9 +14,11 @@ package test
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -290,4 +292,78 @@ func TestAccResourceVMMultipleCDROM(t *testing.T) {
 			resource.ParallelTest(t, resource.TestCase{ProtoV6ProviderFactories: te.AccProviders, Steps: tt.steps})
 		})
 	}
+}
+
+// TestAccResourceVMStrictMedia checks an installer with no guest agent.
+// Supply a disposable bootable ISO that stays running at the boot menu.
+func TestAccResourceVMStrictMedia(t *testing.T) {
+	iso := os.Getenv("TEST_INSTALLER_ISO")
+	if iso == "" {
+		t.Skip("requires TEST_INSTALLER_ISO")
+	}
+	for _, key := range []string{"PROXMOX_VE_TASK_DIR", "PROXMOX_VE_SHUTDOWN_DIR"} {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(key, dir)
+	}
+	te := InitEnvironment(t)
+	const name = "proxmox_virtual_environment_vm.installer"
+	config := func(file string, strict bool) string {
+		return te.RenderConfig(fmt.Sprintf(`
+resource "proxmox_virtual_environment_vm" "installer" {
+  node_name = "{{.NodeName}}"
+  started = true
+  strict_shutdown = %t
+  agent { enabled = false }
+  boot_order = ["ide3"]
+  cdrom {
+    interface = "ide3"
+    file_id = %q
+  }
+}`, strict, file))
+	}
+	var pid int
+	since := time.Now().Unix()
+	check := func(file string) resource.TestCheckFunc {
+		return func(state *terraform.State) error {
+			id := state.RootModule().Resources[name].Primary.ID
+			n, err := strconv.Atoi(id)
+			if err != nil {
+				return err
+			}
+			vm := te.NodeClient().VM(n)
+			st, err := vm.GetVMStatus(t.Context())
+			if err != nil {
+				return err
+			}
+			if st.Status != "running" || st.PID == nil || *st.PID <= 0 || (pid != 0 && *st.PID != pid) {
+				return fmt.Errorf("installer process changed")
+			}
+			pid = *st.PID
+			cfg, err := vm.GetVM(t.Context())
+			if err != nil {
+				return err
+			}
+			if cd := cfg.StorageDevices["ide3"]; cd == nil || cd.FileVolume != file {
+				return fmt.Errorf("unexpected installer medium")
+			}
+			counts, err := vmTaskCounts(te, id, since)
+			if err != nil {
+				return err
+			}
+			if counts["qmstart"] != 1 || counts["qmshutdown"]+counts["qmstop"]+counts["qmreboot"] != 0 {
+				return fmt.Errorf("unexpected power tasks %v", counts)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: te.AccProviders, Steps: []resource.TestStep{
+		{Config: config(iso, true), Check: check(iso)},
+		{Config: config("none", true), Check: check("none")},
+		{Config: config(iso, true), Check: check(iso)},
+		// Restore the fixture's normal teardown policy explicitly.
+		{Config: config(iso, false), Check: check(iso)},
+	}})
 }

@@ -321,6 +321,7 @@ const (
 	mkVMID                             = "vm_id"
 	mkSCSIHardware                     = "scsi_hardware"
 	mkHookScriptFileID                 = "hook_script_file_id"
+	mkStrictShutdown                   = "strict_shutdown"
 	mkStopOnDestroy                    = "stop_on_destroy"
 	mkPurgeOnDestroy                   = "purge_on_destroy"
 	mkDeleteUnreferencedDisksOnDestroy = "delete_unreferenced_disks_on_destroy"
@@ -1723,6 +1724,12 @@ func VM() *schema.Resource {
 			Optional:    true,
 			Default:     dvHookScript,
 		},
+		mkStrictShutdown: {
+			Type:        schema.TypeBool,
+			Description: "Require a responsive QEMU agent and a verified graceful shutdown before offline changes or deletion",
+			Optional:    true,
+			Default:     false,
+		},
 		mkStopOnDestroy: {
 			Type:        schema.TypeBool,
 			Description: "Whether to stop rather than shutdown on VM destroy",
@@ -1987,6 +1994,11 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+
+	if strictShutdown(d) && (d.Get(mkRebootAfterCreation).(bool) || d.Get(mkStopOnDestroy).(bool)) {
+		return diag.Errorf("strict_shutdown requires reboot and stop_on_destroy to be false")
+	}
+
 	var diags diag.Diagnostics
 
 	if len(d.Get(mkClone).([]any)) > 0 {
@@ -2067,6 +2079,10 @@ const shutdownForceStopGrace = 30 * time.Second
 // Shutdown the VM, then wait for it to actually shut down (it may not be shut down immediately if
 // running in HA mode).
 func vmShutdown(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag.Diagnostics {
+	if strictShutdown(d) {
+		return diag.Errorf("strict_shutdown forbids this power operation")
+	}
+
 	tflog.Debug(ctx, "Shutting down VM")
 
 	forceStop := types.CustomBool(true)
@@ -2089,6 +2105,10 @@ func vmShutdown(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) 
 
 // Forcefully stop the VM, then wait for it to actually stop.
 func vmStop(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag.Diagnostics {
+	if strictShutdown(d) {
+		return diag.Errorf("strict_shutdown forbids this power operation")
+	}
+
 	tflog.Debug(ctx, "Stopping VM")
 
 	stopTimeout := d.Get(mkTimeoutStopVM).(int)
@@ -2116,6 +2136,14 @@ func (t *vmPowerTracker) EnsureStopped(ctx context.Context, vmAPI *vms.Client, d
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	if strictShutdown(d) {
+		if err := requireOffline(vmStatus); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
 	}
 
 	if vmStatus == nil || vmStatus.Status == "stopped" {
@@ -2146,9 +2174,19 @@ func (t *vmPowerTracker) EnsureStopped(ctx context.Context, vmAPI *vms.Client, d
 
 // EnsureRunning ensures the VM is running, starting it if it's stopped.
 func (t *vmPowerTracker) EnsureRunning(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag.Diagnostics {
+	if err := checkShutdownFence(d, vmAPI.VMID); err != nil {
+		return diag.FromErr(err)
+	}
+
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	if strictShutdown(d) {
+		if err := requireOffline(vmStatus); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	if vmStatus == nil || vmStatus.Status != "stopped" {
@@ -2195,6 +2233,10 @@ func vmRestartRunning(
 	d *schema.ResourceData,
 	power *vmPowerTracker,
 ) diag.Diagnostics {
+	if strictShutdown(d) {
+		return diag.Errorf("strict_shutdown forbids this power operation")
+	}
+
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
@@ -2270,6 +2312,10 @@ func vmPowerOffForPendingChanges(
 	}
 
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
+	if err == nil && strictShutdown(d) {
+		err = requireOffline(vmStatus)
+	}
+
 	if err != nil {
 		return vmPowerOffForPendingChangesResult{
 			diags: diag.FromErr(err),
@@ -2336,6 +2382,12 @@ func vmFinalizePowerState(
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	if strictShutdown(d) {
+		if err := requireOffline(vmStatus); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	currentlyStopped := vmStatus != nil && vmStatus.Status == "stopped"
@@ -2425,6 +2477,10 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		}
 	} else if checkErr := client.Cluster().CheckVMIDAvailable(ctx, vmID); checkErr != nil {
 		return diag.FromErr(checkErr)
+	}
+
+	if err := checkShutdownFence(d, vmID); err != nil {
+		return diag.FromErr(err)
 	}
 
 	fullCopy := types.CustomBool(cloneFull)
@@ -3270,6 +3326,10 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		return diag.FromErr(checkErr)
 	}
 
+	if err := checkShutdownFence(d, vmID); err != nil {
+		return diag.FromErr(err)
+	}
+
 	diskDeviceObjects, err := disk.GetDiskDeviceObjects(d, resource, nil)
 	if err != nil {
 		return diag.FromErr(err)
@@ -3483,7 +3543,9 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		createBody.HookScript = &hookScript
 	}
 
-	customDiags := sdkresource.TaskResultDiags(client.Node(nodeName).VM(0).CreateVM(ctx, createBody), "VM create")
+	created := client.Node(nodeName).VM(vmID).CreateVMChecked(ctx, createBody, config.TaskSubject())
+
+	customDiags := sdkresource.TaskResultDiags(created, "VM create")
 	if customDiags.HasError() {
 		return customDiags
 	}
@@ -4364,6 +4426,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 
 	vmID, err := strconv.Atoi(d.Id())
 	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if err := checkShutdownFence(d, vmID); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -5499,7 +5565,7 @@ func vmReadCustom(
 		}
 	}
 
-	diags = append(diags, vmReadSMBIOSState(d, smbios, clone)...)
+	diags = append(diags, vmReadSMBIOSState(d, smbios, clone, importing)...)
 
 	// Compare the startup order to the one stored in the state.
 	var startup map[string]any
@@ -5674,6 +5740,7 @@ func vmReadCustom(
 	diags = setDefaultIfNotExists(d, diags, mkTimeoutStartVM, dvTimeoutStartVM)
 	diags = setDefaultIfNotExists(d, diags, mkTimeoutStopVM, dvTimeoutStopVM)
 	diags = setDefaultIfNotExists(d, diags, mkTimeoutMoveDisk, dvTimeoutMoveDisk)
+	diags = setDefaultIfNotExists(d, diags, mkStrictShutdown, false)
 	diags = setDefaultIfNotExists(d, diags, mkStopOnDestroy, dvStopOnDestroy)
 	diags = setDefaultIfNotExists(d, diags, mkPurgeOnDestroy, dvPurgeOnDestroy)
 	diags = setDefaultIfNotExists(d, diags, mkDeleteUnreferencedDisksOnDestroy, dvDeleteUnreferencedDisksOnDestroy)
@@ -5686,10 +5753,11 @@ func vmReadCustom(
 // vmReadSMBIOSState stores the SMBIOS settings reported by Proxmox in the state.
 // For a cloned VM the block is only refreshed when it is configured, so values inherited
 // from the template do not show up as a diff when the block is absent.
-func vmReadSMBIOSState(d *schema.ResourceData, smbios map[string]any, clone []any) diag.Diagnostics {
+func vmReadSMBIOSState(d *schema.ResourceData, smbios map[string]any, clone []any, importing bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	currentSMBIOS := d.Get(mkSMBIOS).([]any)
+	remoteUUID, _ := smbios[mkSMBIOSUUID].(string)
 
 	switch {
 	case len(clone) > 0 && len(currentSMBIOS) > 0:
@@ -5708,7 +5776,7 @@ func vmReadSMBIOSState(d *schema.ResourceData, smbios map[string]any, clone []an
 		err := d.Set(mkSMBIOS, []any{})
 		diags = append(diags, diag.FromErr(err)...)
 	default:
-		if len(currentSMBIOS) > 0 ||
+		if len(currentSMBIOS) > 0 || (importing && remoteUUID != "") ||
 			smbios[mkSMBIOSFamily] != dvSMBIOSFamily ||
 			smbios[mkSMBIOSManufacturer] != dvSMBIOSManufacturer ||
 			smbios[mkSMBIOSProduct] != dvSMBIOSProduct ||
@@ -6244,6 +6312,9 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	}
 
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+	if strictShutdown(d) {
+		ctx = api.WithoutReadRetries(ctx)
+	}
 
 	config := m.(proxmoxtf.ProviderConfiguration)
 
@@ -6283,6 +6354,40 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	oldTPM, _ := d.GetChange(mkTPMState)
 	if err := checkManagedFirmware(vmConfig, oldEFI, oldTPM); err != nil {
 		return diag.FromErr(err)
+	}
+
+	// Establish the offline boundary before pool, migration, disk or config writes.
+	if err := checkShutdownFence(d, vmID); err != nil {
+		return diag.FromErr(err)
+	}
+
+	if strictShutdown(d) {
+		if onlyMediaChanged(d) {
+			if err := swapStrictMedia(ctx, vmAPI, d, vmConfig); err != nil {
+				d.Partial(true) // Preserve the previous binding if the live change is unconfirmed.
+				return diag.FromErr(err)
+			}
+
+			return nil
+		}
+
+		if onlyShutdownPolicyChanged(d) {
+			return vmRead(ctx, d, m)
+		}
+
+		if err := prepareStrictShutdown(ctx, vmAPI, d, false, config.TaskSubject()); err != nil {
+			return diag.FromErr(err)
+		}
+
+		// Pending values may have become active during shutdown.
+		vmConfig, e = vmAPI.GetVMForWrite(ctx, generation)
+		if e != nil {
+			return diag.FromErr(e)
+		}
+
+		if err := checkManagedFirmware(vmConfig, oldEFI, oldTPM); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	e = vmUpdatePool(ctx, d, client.Pool(), vmID)
@@ -7660,6 +7765,9 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	}
 
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
+	if strictShutdown(d) {
+		ctx = api.WithoutReadRetries(ctx)
+	}
 
 	timeout := d.Get(mkTimeoutStopVM).(int)
 	shutdownTimeout := d.Get(mkTimeoutShutdownVM).(int)
@@ -7682,6 +7790,10 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 
 	vmID, err := strconv.Atoi(d.Id())
 	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if err := checkShutdownFence(d, vmID); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -7708,6 +7820,37 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		return diag.FromErr(err)
 	}
 
+	if strictShutdown(d) {
+		if err := prepareStrictShutdown(ctx, vmAPI, d, true, config.TaskSubject()); err != nil {
+			return diag.FromErr(err)
+		}
+	} else if stopDiags := legacyStopForDelete(ctx, vmAPI, d); stopDiags != nil {
+		return stopDiags
+	}
+
+	purge := d.Get(mkPurgeOnDestroy).(bool)
+	deleteUnreferencedDisks := d.Get(mkDeleteUnreferencedDisksOnDestroy).(bool)
+
+	deleteResult := vmAPI.DeleteStoppedVMChecked(ctx, generation, purge, deleteUnreferencedDisks, config.TaskSubject(),
+		func(status *vms.GetStatusResponseData) error {
+			return prepareVMDelete(d, vmID, status)
+		})
+
+	diags := sdkresource.TaskResultDiags(deleteResult, "VM delete")
+	if diags.HasError() {
+		return diags
+	}
+
+	if err := finishVMDelete(vmID); err != nil {
+		return append(diags, diag.FromErr(err)...)
+	}
+
+	d.SetId("")
+
+	return diags
+}
+
+func legacyStopForDelete(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag.Diagnostics {
 	// Stop or shut down the virtual machine before deleting it.
 	status, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
@@ -7741,19 +7884,7 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 		}
 	}
 
-	purge := d.Get(mkPurgeOnDestroy).(bool)
-	deleteUnreferencedDisks := d.Get(mkDeleteUnreferencedDisksOnDestroy).(bool)
-
-	deleteResult := vmAPI.DeleteStoppedVM(ctx, generation, purge, deleteUnreferencedDisks)
-
-	diags := sdkresource.TaskResultDiags(deleteResult, "VM delete")
-	if diags.HasError() {
-		return diags
-	}
-
-	d.SetId("")
-
-	return diags
+	return nil
 }
 
 // getDiskDatastores returns a list of the used datastores in a VM.

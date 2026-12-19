@@ -591,6 +591,7 @@ output "ubuntu_vm_public_key" {
     from `false` to `true` converts an existing VM to a template in place.
     Converting a template back to a regular VM is not supported (defaults to
     `false`).
+- `strict_shutdown` - (Optional) Require verified guest-agent shutdown for running VMs before offline updates and deletion (defaults to `false`). See [Strict shutdown](#strict-shutdown).
 - `stop_on_destroy` - (Optional) Whether to stop rather than shutdown on VM destroy (defaults to `false`)
 - `purge_on_destroy` - (Optional) Whether to purge the VM from backup configurations on destroy (defaults to `true`)
 - `delete_unreferenced_disks_on_destroy` - (Optional) Whether to delete unreferenced disks on destroy (defaults to `true`)
@@ -679,13 +680,114 @@ refresh and update fail. Recover the original volume and check its contents.
 The presence of a device in the configuration cannot establish that its
 contents are unchanged. Check volume identities and guest state independently.
 
+## Review after import
+
+Import discovers an SMBIOS block even if the server only reports a UUID.
+Compare the UUID and VM generation with independent records. Configure the
+matching UUID explicitly before applying. Omitting the imported block can
+plan deletion of smbios1. A different UUID requires investigation.
+
+Import cannot recover the previous provider policy. Review the complete
+plan without applying it. In particular, purge_on_destroy,
+delete_unreferenced_disks_on_destroy and reboot_after_update default to
+true, and strict_shutdown defaults to false. Reconcile these settings in a
+separate update before allowing replacement or destroy. Verify actual EFI,
+TPM and disk volume names independently. A clean plan does not establish
+volume identity within a datastore.
+
+## Deletion with VM-specific permissions
+
+Deleting a VM can remove direct permissions on its VMID even with
+`purge_on_destroy = false`. A final configuration read can therefore lose
+`VM.Audit`. The SDKv2 resource submits DELETE once. It follows the exact
+`qmdestroy` UPID returned by that request. The node, VMID, operation and full
+API principal must match every status response, including separate `user`
+and `tokenid` for a token. Only terminal `stopped` with `exitstatus = OK`
+qualifies.
+
+After that proof, a configuration read denied specifically for `VM.Audit`
+on the same `/vms/<vmid>` completes destroy with a warning. This confirms
+the original deletion operation. It cannot independently establish current
+absence or the disposition of every volume. A visible configuration,
+generic 403, unrelated denial or failed task verification leaves the state
+binding intact. Refresh and import never interpret 403 as absence.
+
+For protection across invocations, keep `PROXMOX_VE_SHUTDOWN_DIR` stable
+as described below. An unresolved `delete-<vmid>.pending` blocks further
+operations even after the receipt directory rotates. Without this directory
+the single-dispatch guarantee covers only the current invocation. Never
+automatically retry a failed destroy.
+
+For an interrupted or older destroy, pause automation and VMID reuse.
+Preserve the original state version and private receipts. Match the accepted
+UPID to the original operation and verify its terminal status, identity and
+target. An authorized independent observer should check configuration,
+inventory, pool membership and expected storage objects, including any
+retained volumes. A filtered empty list is inconclusive. Resolve any
+conflict before changing state. If the original VM is conclusively gone,
+review a dry run of state removal for the exact resource instance, retain
+the backend lock during removal and review a fresh plan before resuming.
+Retire an unresolved guard only after reconciliation. A replacement VM
+requires separate ownership verification.
+
+## Strict shutdown
+
+For the SDKv2 VM resource, apply `strict_shutdown = true` and
+`stop_on_destroy = false` separately before a replacement or destroy.
+Deletion uses the prior state. Older state defaults to the existing behavior.
+Leave `reboot = false` at creation. Use a single writer. Supply two separate
+absolute directories with mode 0700, neither inside the other.
+
+- `PROXMOX_VE_SHUTDOWN_DIR` must persist per cluster across every invocation,
+  including refresh, replacement, retries and provider process changes.
+  Retain this setting even during recovery of older state.
+- `PROXMOX_VE_TASK_DIR` stores task receipts and can be empty and new on
+  every invocation. Retain previous receipts for reconciliation.
+
+To swap ISO media in existing drives, keep `started = true` and change only
+`cdrom` file IDs. The provider checks the active drives and media without
+calling the guest agent or changing power. During installation, disable the
+agent or set `agent.wait_for_ip.disabled = true` to skip normal IP discovery
+on refresh if the agent is configured but has not started.
+
+For a guarded live swap or ejection (file_id = "none"), keep the existing
+boot order and use an exclusive writer. The provider checks VM generation,
+PID, uptime, drives, current and pending boot order, and configuration digest.
+With no preexisting pending changes it may revert only boot, once, if the
+sole pending change appends exactly the single changed drive. It uses the
+new digest and verifies the result. Concurrent identical edits cannot be
+attributed by PVE. Exclude other writers during this operation. Retain
+media-<vmid>.pending after an ambiguous write until independently reconciled.
+Other CD changes report boot conflicts instead of overwriting the order.
+
+For other hardware changes on a running VM set `started = false`. Apply
+`started = true` separately after verifying the changes. A confirmed stopped
+guest needs no agent. For a running guest the provider checks active and
+pending agent configuration, pings the agent, then sends one shutdown with
+`forceStop=0`. It requires the original `qmshutdown` UPID for this node and
+VM and the exact API principal in that UPID. For `user@realm!name` the
+status must report `user` as `user@realm` and `tokenid` as `name`. For
+password or ticket authentication `tokenid` must be absent. Combined or
+ambiguous fields are rejected. The provider requires the same UPID in
+every status response, terminal `OK` and a fresh stopped status within
+`timeout_shutdown_vm`. HA-managed guests are unsupported. There is no
+fallback to Stop, ACPI or reboot.
+
+If `shutdown-<vmid>.pending` remains in `PROXMOX_VE_SHUTDOWN_DIR`, halt
+automation. Verify ownership, the original receipt, task outcome and actual
+guest state independently. Only retire the empty directory after manual
+reconciliation. A receipt showing `accepted` records dispatch only.
+Replacing the guard directory defeats protection. The local guard cannot
+control other writers or prove guest filesystem integrity.
+
 ## Qemu guest agent
 
 Qemu-guest-agent is an application which can be installed inside guest VM, see
 [Proxmox Wiki](https://pve.proxmox.com/wiki/Qemu-guest-agent) and [Proxmox
 Documentation](https://pve.proxmox.com/pve-docs/pve-admin-guide.html#qm_qemu_agent)
 
-Changing `started` to `false` on a running VM uses `Stop` when the guest agent
+With the default `strict_shutdown = false`, changing `started` to `false`
+on a running VM uses `Stop` when the guest agent
 is disabled. This cuts power immediately, even with ACPI enabled. Shut down
 the guest cleanly before applying the change if it has data to flush.
 With the agent enabled the provider requests `Shutdown` with a forced stop

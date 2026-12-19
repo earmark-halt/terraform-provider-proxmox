@@ -197,5 +197,6 @@ func reconcileCDROMBootOrder(ctx context.Context, client *vms.Client, d *schema.
 		return nil
 	}
 
-	return client.UpdateVM(ctx, &vms.UpdateRequestBody{Boot: &vms.CustomBoot{Order: &desired}})
+	// Only the guarded live path has evidence for a targeted revert.
+	return fmt.Errorf("boot order changed after CD-ROM update. Reconcile current and pending boot before continuing")
 }

@@ -75,6 +75,13 @@ func NewConnection(endpoint string, insecure bool, minTLS string, extraHeaders m
 // NewConnectionWithCA restricts this API connection to a PEM trust bundle.
 // Empty caFile retains the system trust store.
 func NewConnectionWithCA(endpoint string, insecure bool, minTLS string, extraHeaders map[string]string, caFile string) (*Connection, error) {
+	return NewConnectionWithTLS(endpoint, insecure, minTLS, extraHeaders, caFile, false)
+}
+
+// NewConnectionWithTLS applies the provider TLS policy before wrapping the transport.
+func NewConnectionWithTLS(
+	endpoint string, insecure bool, minTLS string, extraHeaders map[string]string, caFile string, requireHybrid bool,
+) (*Connection, error) {
 	u, err := url.ParseRequestURI(endpoint)
 	if err != nil {
 		return nil, errors.New(
@@ -97,9 +104,24 @@ func NewConnectionWithCA(endpoint string, insecure bool, minTLS string, extraHea
 		return nil, err
 	}
 
+	if requireHybrid && (version != tls.VersionTLS13 || insecure) {
+		return nil, errors.New("require_x25519mlkem768 requires TLS 1.3 and certificate verification (insecure=false)")
+	}
+
 	roots, err := apiRoots(caFile, insecure)
 	if err != nil {
 		return nil, err
+	}
+
+	tlsConfig := &tls.Config{
+		RootCAs:            roots,
+		MinVersion:         version,
+		InsecureSkipVerify: insecure, //nolint:gosec
+	}
+	if requireHybrid {
+		tlsConfig.MinVersion = tls.VersionTLS13
+		tlsConfig.MaxVersion = tls.VersionTLS13
+		tlsConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 	}
 
 	var transport http.RoundTripper = &http.Transport{
@@ -107,12 +129,7 @@ func NewConnectionWithCA(endpoint string, insecure bool, minTLS string, extraHea
 		// pveproxy closes a keep-alive connection after 5 s idle. Dropping ours sooner keeps a request from being written
 		// to a connection the server is closing, which fails with a bare EOF that Go does not retry for a PUT or POST.
 		IdleConnTimeout: 3 * time.Second,
-		TLSClientConfig: &tls.Config{
-			RootCAs: roots,
-			// deepcode ignore InsecureTLSConfig: the min TLS version is configurable
-			MinVersion:         version,
-			InsecureSkipVerify: insecure, //nolint:gosec
-		},
+		TLSClientConfig: tlsConfig,
 	}
 
 	if len(extraHeaders) > 0 {
@@ -165,10 +182,14 @@ func rejectEndpointDowngrade(endpointHost string) func(*http.Request, []*http.Re
 	}
 }
 
-// VirtualEnvironmentClient implements an API client for the Proxmox Virtual Environment API.
+// TaskSubject identifies the principal used for node operations, including
+// the token name when token authentication is selected.
+func (c *client) TaskSubject() string { return c.subject }
+
 type client struct {
-	conn *Connection
-	auth Authenticator
+	subject string
+	conn    *Connection
+	auth    Authenticator
 }
 
 // NewClient creates and initializes a VirtualEnvironmentClient instance.
@@ -178,15 +199,20 @@ func NewClient(creds Credentials, conn *Connection) (Client, error) {
 	}
 
 	var auth Authenticator
+	var subject string
 
 	var err error
 
 	switch {
 	case creds.TokenCredentials != nil:
+		subject, _, _ = strings.Cut(creds.TokenCredentials.APIToken, "=")
 		auth, err = NewTokenAuthenticator(*creds.TokenCredentials)
 	case creds.TicketCredentials != nil:
+		_, rest, _ := strings.Cut(creds.TicketCredentials.AuthTicket, ":")
+		subject, _, _ = strings.Cut(rest, ":")
 		auth, err = NewTicketAuthenticator(*creds.TicketCredentials)
 	case creds.UserCredentials != nil:
+		subject = creds.UserCredentials.Username
 		auth = NewUserAuthenticator(*creds.UserCredentials, conn)
 	default:
 		return nil, errors.New("must provide either user credentials, an API token, or a ticket")
@@ -196,9 +222,15 @@ func NewClient(creds Credentials, conn *Connection) (Client, error) {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	// A non-token login must never be interpreted as a token principal.
+	if creds.TokenCredentials == nil && strings.Contains(subject, "!") {
+		subject = ""
+	}
+
 	return &client{
-		conn: conn,
-		auth: auth,
+		subject: subject,
+		conn:    conn,
+		auth:    auth,
 	}, nil
 }
 
@@ -222,9 +254,18 @@ func NewRootTicketClient(c Client, executor NodeCommandExecutor) (Client, error)
 	}
 
 	return &client{
-		conn: inner.conn,
-		auth: newRootTicketAuthenticator(inner.auth, executor),
+		subject: rootUsername,
+		conn:    inner.conn,
+		auth:    newRootTicketAuthenticator(inner.auth, executor),
 	}, nil
+}
+
+type noReadRetryKey struct{}
+
+// WithoutReadRetries makes a failed observation terminal for a strict
+// power operation. Polling a known running worker is still allowed.
+func WithoutReadRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noReadRetryKey{}, true)
 }
 
 // DoRequest performs a HTTP request against a JSON API endpoint.
@@ -317,7 +358,7 @@ func (c *client) DoRequest(
 	const attempts = 3
 	var attempt int
 	gateway := errors.New("temporary gateway failure")
-	canRetry := req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody)
+	canRetry := ctx.Value(noReadRetryKey{}) == nil && req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody)
 
 	// The final response goes through the ordinary HTTP error decoder.
 	//nolint:bodyclose // closed below or before the next attempt
