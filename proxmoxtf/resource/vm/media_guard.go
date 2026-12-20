@@ -38,11 +38,11 @@ type mediaSnapshot struct {
 
 func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 	generation string, order []string, blocks []any, expected map[string]string,
-	initial *vms.GetStatusResponseData, tray bool,
+	initial *vms.GetStatusResponseData, verifyDrives bool,
 ) (mediaSnapshot, error) {
 	var snap mediaSnapshot
 
-	offline := tray && initial.Status == "stopped"
+	offline := verifyDrives && initial.Status == "stopped"
 	if generation == "" || len(order) == 0 || (!offline && (initial.PID == nil || *initial.PID <= 0 || initial.Uptime == nil || *initial.Uptime < 0)) {
 		return snap, errors.New("missing installer identity or boot order")
 	}
@@ -88,6 +88,10 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 
 	snap.other = make(map[string]any)
 
+	// A running installer boots from ide2. Its data disk need not be
+	// scsi0. Check every storage slot against the pending view instead.
+	liveInstaller := verifyDrives && !offline && installerMedia(expected) && slices.Equal(order, []string{"ide2"})
+
 	seen := map[string]bool{}
 	for _, item := range items {
 		if item.Key == "" || seen[item.Key] || (item.Delete != nil && *item.Delete != 0) {
@@ -97,7 +101,10 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		seen[item.Key] = true
 
 		_, managed := expected[item.Key]
-		if tray && (managed || item.Key == "ide3" || item.Key == "scsi0") && !samePendingDrive(item, current) {
+		bus := strings.TrimRight(item.Key, "0123456789")
+
+		storage := liveInstaller && bus != item.Key && slices.Contains(vms.StorageInterfaces, bus)
+		if verifyDrives && (managed || item.Key == "ide3" || item.Key == "scsi0" || storage) && !samePendingDrive(item, current) {
 			return snap, errors.New("device conflicts with pending view")
 		}
 
@@ -125,14 +132,22 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		return snap, errors.New("missing boot in pending view")
 	}
 
-	if tray {
+	if verifyDrives {
 		for slot := range expected {
 			if !seen[slot] {
 				return snap, errors.New("missing optical drive in pending view")
 			}
 		}
 
-		if !seen["scsi0"] || snap.other["vmgenid"] != generation || !sameTrayConfig(cfg, current, expected, vm.VMID) {
+		if liveInstaller {
+			for slot := range current.StorageDevices {
+				if !seen[slot] {
+					return snap, errors.New("missing installer drive in pending view")
+				}
+			}
+		}
+
+		if (!liveInstaller && !seen["scsi0"]) || snap.other["vmgenid"] != generation || !sameTrayConfig(cfg, current, expected, vm.VMID, !liveInstaller) {
 			return snap, errors.New("inconsistent current, effective or pending CD-ROM configuration")
 		}
 		// Compare every other decoded setting across the operation, including
@@ -163,7 +178,7 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		return snap, err
 	}
 
-	if last.Digest == nil || *last.Digest != snap.digest || (tray && !reflect.DeepEqual(cfg, last)) {
+	if last.Digest == nil || *last.Digest != snap.digest || (verifyDrives && !reflect.DeepEqual(cfg, last)) {
 		return snap, errors.New("configuration changed during media verification")
 	}
 
@@ -197,6 +212,14 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 	}
 
 	tray := strictTrayChange(d)
+	// An installer swap keeps ide2 boot and its existing pending-only
+	// correction rule. Check the full inventory and both workers just as
+	// strictly as for a data tray.
+	installer := strictStart(d) && slices.Equal(order, []string{"ide2"}) &&
+		installerMedia(before) && installerMedia(after) && before["ide3"] != after["ide3"] &&
+		before["ide0"] == after["ide0"] && before["ide1"] == after["ide1"] && before["ide2"] == after["ide2"]
+	checked := tray || installer
+
 	old, requested := d.GetChange(mkCDROM)
 	next := requested.([]any)
 
@@ -208,7 +231,7 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 		priorOrder = []string{"ide2"}
 	}
 
-	pre, err := readMediaSnapshot(ctx, vm, generation, priorOrder, old.([]any), before, initial, tray)
+	pre, err := readMediaSnapshot(ctx, vm, generation, priorOrder, old.([]any), before, initial, checked)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +240,7 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 		return nil, errors.New("existing boot order conflict")
 	}
 
-	if tray && (originalDigest == nil || pre.digest != *originalDigest) {
+	if checked && (originalDigest == nil || pre.digest != *originalDigest) {
 		return nil, errors.New("configuration changed before CD-ROM update")
 	}
 
@@ -241,24 +264,29 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 		body.Boot = &vms.CustomBoot{Order: &order}
 	}
 
+	var worker string
+
 	dispatch := func(req *vms.UpdateRequestBody) error {
-		if tray {
-			return vm.StrictMediaUpdate(ctx, req, subject)
+		if !checked {
+			return dispatchMediaOnce(ctx, vm, req)
 		}
 
-		return dispatchMediaOnce(ctx, vm, req)
+		var err error
+		worker, err = vm.StrictMediaUpdateAfter(ctx, req, subject, worker)
+
+		return err
 	}
 
 	if err := dispatch(body); err != nil {
 		return nil, err
 	}
 
-	post, err := readMediaSnapshot(ctx, vm, generation, order, next, after, pre.status, tray)
+	post, err := readMediaSnapshot(ctx, vm, generation, order, next, after, pre.status, checked)
 	if err != nil {
 		return nil, err
 	}
 
-	if !reflect.DeepEqual(pre.other, post.other) || !reflect.DeepEqual(pre.config, post.config) || (tray && pre.digest == post.digest) {
+	if !reflect.DeepEqual(pre.other, post.other) || !reflect.DeepEqual(pre.config, post.config) || (checked && pre.digest == post.digest) {
 		return nil, errors.New("unexpected configuration or unchanged digest after media update")
 	}
 
@@ -299,13 +327,13 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 			return nil, err
 		}
 
-		final, err := readMediaSnapshot(ctx, vm, generation, order, next, after, post.status, tray)
+		final, err := readMediaSnapshot(ctx, vm, generation, order, next, after, post.status, checked)
 		if err != nil {
 			return nil, err
 		}
 
 		if final.pending != "" || final.active != pre.active || !reflect.DeepEqual(pre.other, final.other) ||
-			!reflect.DeepEqual(pre.config, final.config) || (tray && final.digest == post.digest) {
+			!reflect.DeepEqual(pre.config, final.config) || (checked && final.digest == post.digest) {
 			return nil, errors.New("boot correction not confirmed")
 		}
 

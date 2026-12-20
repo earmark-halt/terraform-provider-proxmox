@@ -33,33 +33,52 @@ func mediaRecoveryEnabled() bool {
 	return enabled
 }
 
-// Refresh receives only the prior binding. The operator must pin
-// the independently verified outcome. Never derive permission from drift.
-func recoveryTransition(d *schema.ResourceData, target string) bool {
+// Derive the expected layout from the prior binding and the independently
+// verified ide3 target, never from the newly observed devices. An empty
+// boot slot means that this transition cannot be recovered.
+func recoveryTransition(d *schema.ResourceData, target string) (string, []any) {
 	blocks := d.Get(mkCDROM).([]any)
 
-	before, _ := cdromFiles(blocks)
+	before, slots := cdromFiles(blocks)
 	if len(before) != len(blocks) {
-		return false
+		return "", nil
 	}
 
 	order := d.Get(mkBootOrder).([]any)
-
 	running := d.Get(mkStarted) == true
-	if installerMedia(before) {
-		return !running && slices.Equal(order, []any{"ide2"}) && target == "absent"
+	prior := before["ide3"]
+
+	if installerMedia(before) && slices.Equal(order, []any{"ide2"}) {
+		if !running && target == "absent" {
+			return "scsi0", nil
+		}
+
+		if !running || target == prior || !trayISO.MatchString(target) {
+			return "", nil
+		}
+
+		// Keep all four positions, including a noncanonical HCL list order.
+		// Do not mutate a shared map in the prior state on a failed read.
+		next := slices.Clone(blocks)
+		next[slices.Index(slots, "ide3")] = map[string]any{mkCDROMInterface: "ide3", mkCDROMFileID: target}
+
+		return "ide2", next
 	}
 
 	if !slices.Equal(order, []any{"scsi0"}) || len(before) > 1 {
-		return false
+		return "", nil
 	}
 
-	prior := before["ide3"]
-	if !running {
-		return (len(before) == 0 && target == "none") || (prior == "none" && target == "absent")
+	switch {
+	case !running && prior == "none" && target == "absent":
+		return "scsi0", nil
+	case !running && len(before) == 0 && target == "none",
+		running && prior == "none" && trayISO.MatchString(target),
+		running && trayISO.MatchString(prior) && target == "none":
+		return "scsi0", []any{map[string]any{mkCDROMInterface: "ide3", mkCDROMFileID: target}}
+	default:
+		return "", nil
 	}
-
-	return (prior == "none" && trayISO.MatchString(target)) || (trayISO.MatchString(prior) && target == "none")
 }
 
 func recoveryPower(status *vms.GetStatusResponseData, id int, running bool) bool {
@@ -142,12 +161,12 @@ func verifyRecoveryInventory(d *schema.ResourceData, expected url.Values, snap m
 func recoverMedia(ctx context.Context, d *schema.ResourceData, client proxmox.Client, id int) diag.Diagnostics {
 	expected, err := url.ParseQuery(os.Getenv(mediaRecoveryEnv))
 
-	target := expected.Get("ide3")
+	boot, blocks := recoveryTransition(d, expected.Get("ide3"))
 	if err != nil || id <= 0 || d.Get(mkVMID) != id || expected.Get("vmid") != d.Id() ||
 		expected.Get("node") != d.Get(mkNodeName) || expected.Get("vmgenid") != d.Get(mkGenerationID) ||
 		!mediaConfigDigest.MatchString(expected.Get("digest")) || d.IsNewResource() || d.Get(mkStrictStart) != true ||
 		d.Get(mkStrictShutdown) != true || d.Get(mkReconcileCDBoot) == true || d.Get(mkTemplate) == true ||
-		d.Get(mkRebootAfterCreation) == true || d.Get(mkRebootAfterUpdate) == true || !recoveryTransition(d, target) {
+		d.Get(mkRebootAfterCreation) == true || d.Get(mkRebootAfterUpdate) == true || boot == "" {
 		return diag.Errorf("media recovery requires the previous strict VM binding and a supported media transition")
 	}
 
@@ -197,19 +216,14 @@ func recoverMedia(ctx context.Context, d *schema.ResourceData, client proxmox.Cl
 		expected.Del("min_uptime")
 	}
 
-	var blocks []any
-	if target != "absent" {
-		blocks = []any{map[string]any{mkCDROMInterface: "ide3", mkCDROMFileID: target}}
-	}
-
 	files, _ := cdromFiles(blocks)
 
-	snap, err := readMediaSnapshot(ctx, vm, d.Get(mkGenerationID).(string), []string{"scsi0"}, blocks, files, status, true)
+	snap, err := readMediaSnapshot(ctx, vm, d.Get(mkGenerationID).(string), []string{boot}, blocks, files, status, true)
 	if err != nil {
 		return diag.FromErr(err)
 	}
 
-	if snap.pending != "" || snap.active != "order=scsi0" || !recoveryPower(snap.status, id, running) {
+	if snap.pending != "" || snap.active != "order="+boot || !recoveryPower(snap.status, id, running) {
 		return diag.Errorf("unexpected power or boot state during media recovery")
 	}
 
@@ -231,7 +245,7 @@ func recoverMedia(ctx context.Context, d *schema.ResourceData, client proxmox.Cl
 		return diag.FromErr(err)
 	}
 
-	if err = d.Set(mkBootOrder, []string{"scsi0"}); err != nil {
+	if err = d.Set(mkBootOrder, []string{boot}); err != nil {
 		return diag.FromErr(err)
 	}
 

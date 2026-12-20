@@ -356,7 +356,7 @@ func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData
 	}
 
 	if tray {
-		if !sameTrayConfig(cfg, active, before, vm.VMID) || cfg.Digest == nil || *cfg.Digest == "" || subject == "" {
+		if !sameTrayConfig(cfg, active, before, vm.VMID, true) || cfg.Digest == nil || *cfg.Digest == "" || subject == "" {
 			return errors.New("unverified current or effective CD-ROM configuration, digest or task subject")
 		}
 	} else {

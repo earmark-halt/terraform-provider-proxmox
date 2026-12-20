@@ -829,10 +829,18 @@ writer and reconcile any unresolved start or shutdown before proceeding.
 
 For other strict live swaps with no existing pending changes, the provider
 may revert only boot, once, if the sole pending change appends exactly
-the single changed drive. It uses the
-new digest and verifies the result. Concurrent identical edits cannot be
-attributed by PVE. Exclude other writers during this operation. Retain
-media-<vmid>.pending after an ambiguous write until independently reconciled.
+the single changed drive. It uses the new digest and verifies the result.
+This includes a running four-ISO installer booting only from `ide2` when
+just the ISO on `ide3` changes. The disk-boot option
+`reconcile_cdrom_boot_order` stays false for this installer. With both
+strict policies, the provider checks each returned `qmconfig` UPID,
+VM, node, full principal and terminal `OK`. A boot correction requires
+a distinct worker if both replies contain UPIDs. An explicit synchronous
+null reply has no worker. A lost reply never authorizes a correction.
+
+PVE cannot distinguish identical edits by concurrent writers. Exclude
+other writers during this operation. Retain `media-<vmid>.pending` after
+an ambiguous write until independently reconciled.
 Other CD changes report boot conflicts instead of overwriting the order.
 
 For other hardware changes on a running VM set `started = false`. Apply
@@ -871,16 +879,40 @@ independently. A matching configuration alone cannot identify a worker.
 If a request could still complete, stop here. Never retry the update,
 delete the binding or create a substitute marker to allow a refresh.
 
-For an existing VM with both strict policies, automatic reboots, forced
-stop and boot correction must be disabled. The supported transitions are
-removing the four installer ISOs and moving boot from ide2 to scsi0 while
-stopped, adding or removing an empty ide3 while stopped, and inserting or
-ejecting a data ISO in an existing ide3 while running. Every final boot
-order must be exactly scsi0. Compare the original plan and pre-operation
-identity with current and effective configuration, pending rows and power
-status. Require stable identity, the exact intended media, unchanged other
-hardware and no pending changes. Keep the original guard directory and a
-separate new receipt directory for each invocation.
+Use the original binding with `strict_start` and `strict_shutdown` enabled.
+Keep `reboot`, `reboot_after_update`, `stop_on_destroy` and
+`reconcile_cdrom_boot_order` disabled. Compare the original plan and
+pre-operation identity with current and effective configuration, pending
+rows and power status. Require stable identity, the intended media,
+unchanged other hardware and no pending changes. Keep the original guard
+directory and use a separate new receipt directory for each invocation.
+
+| Original operation | Required power | Final boot order |
+| --- | --- | --- |
+| Replace only the ISO on ide3 in a four-ISO installer | Running throughout | ide2 only |
+| Remove all four installer drives and change boot to disk | Stopped | scsi0 only |
+| Add or remove one empty ide3 | Stopped | scsi0 only |
+| Insert or eject a data ISO in an existing ide3 | Running throughout | scsi0 only |
+
+For the running installer the prior state must already have four ISO
+drives on `ide0` through `ide3`, `started = true` and only `ide2` in
+`boot_order`. Check the original plan for a single update changing only
+the file ID on `ide3`. The other three file IDs and all slot positions
+come from that state. A new ISO on another slot, an empty tray, a stopped
+guest or an outstanding boot change prevents this recovery.
+
+If the reply to the media POST was lost, do not send another POST or a
+boot correction. If the first request completed and the reply to
+`revert=boot` was lost, account for both requests separately. Check the
+original receipts and task results, including the exact UPID, node, VMID,
+worker type, user, token ID when applicable, and terminal success for
+each asynchronous operation. An accepted receipt alone does not prove
+completion. A missing UPID after transport failure is inconclusive.
+Recovery never searches task history or infers the worker from a similar
+task. Stop unless independent evidence establishes completion and
+excludes any outstanding work. Use the final digest after both requests
+when a correction ran. Both boot views must already be `order=ide2`
+with nothing pending. This procedure cannot repair boot or change power.
 
 For this VM alone, set `PROXMOX_VE_MEDIA_RECOVERY` to a URL-encoded query
 string for the independently confirmed result. Use the following fields
@@ -891,12 +923,23 @@ once each. Keep the values private.
 - `pid` is 0 for a stopped VM. For a running VM provide the original PID
   and `min_uptime` in positive whole seconds from before the request.
 - `ide3` is the intended ISO file ID, `none` for an empty drive or
-  `absent` for no drive. Include the exact volume ID of every other disk
-  under its slot name, including `scsi0`. Include `efidisk0`, `tpmstate0`
-  and the SMBIOS `uuid` when present. Omit disk options such as size.
+  `absent` for no drive. For a running installer supply the different
+  target ISO for `ide3` only. Do not supply `ide0`, `ide1` or `ide2`.
+  Include the verified volume ID of every data disk under its actual
+  slot name, including `scsi0` when present. Include `efidisk0`,
+  `tpmstate0` and the SMBIOS `uuid` when present. Omit disk options such
+  as size.
 
-An example for adding an empty drive to a stopped guest with only scsi0
-is shown below. Replace every value with independently checked evidence.
+For example, a running installer with one data disk and no EFI, TPM
+or SMBIOS UUID could have the following recovery value. Replace every
+field with independently checked evidence.
+
+```text
+node=n1&vmid=101&vmgenid=11111111-1111-4111-8111-111111111111&digest=0123456789abcdef0123456789abcdef01234567&pid=1234&min_uptime=60&ide3=local%3Aiso%2Fnext.iso&scsi0=local-lvm%3Avm-101-disk-0
+```
+
+For comparison, adding an empty drive to a stopped guest with only
+scsi0 would use a value of this form.
 
 ```text
 node=n1&vmid=101&vmgenid=11111111-1111-4111-8111-111111111111&digest=0123456789abcdef0123456789abcdef01234567&pid=0&ide3=none&scsi0=local-lvm%3Avm-101-disk-0

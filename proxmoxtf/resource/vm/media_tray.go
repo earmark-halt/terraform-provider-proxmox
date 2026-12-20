@@ -204,7 +204,7 @@ func checkTraySnapshot(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 
 // Ordinary refresh ignores unmanaged slots. Here the absence of ide3 must
 // also be verified. Keep the rest of the device inventory intact.
-func sameTrayConfig(cfg, current *vms.GetResponseData, files map[string]string, id int) bool {
+func sameTrayConfig(cfg, current *vms.GetResponseData, files map[string]string, id int, requireSCSI0 bool) bool {
 	effective := *cfg
 
 	effective.BootOrder = current.BootOrder // checked separately against /pending
@@ -213,7 +213,11 @@ func sameTrayConfig(cfg, current *vms.GetResponseData, files map[string]string, 
 	}
 
 	disk := cfg.StorageDevices["scsi0"]
-	if disk == nil || disk.FileVolume == "" || disk.IsCloudInitDrive(id) || (disk.Media != nil && *disk.Media != "disk") {
+	if disk == nil && requireSCSI0 {
+		return false
+	}
+
+	if disk != nil && (disk.FileVolume == "" || disk.IsCloudInitDrive(id) || (disk.Media != nil && *disk.Media != "disk")) {
 		return false
 	}
 

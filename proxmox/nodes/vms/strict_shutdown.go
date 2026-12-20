@@ -49,8 +49,17 @@ func (c *Client) CreateVMChecked(ctx context.Context, body *CreateRequestBody, s
 // null for synchronous completion, or the original qmconfig worker. Neither
 // response replaces the caller's independent current and pending checks.
 func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody, subject string) error {
+	_, err := c.StrictMediaUpdateAfter(ctx, body, subject, "")
+
+	return err
+}
+
+// StrictMediaUpdateAfter verifies the original qmconfig worker and returns
+// its UPID. A separate boot correction cannot reuse the first response.
+// A synchronous acknowledgement has no worker and returns an empty ID.
+func (c *Client) StrictMediaUpdateAfter(ctx context.Context, body *UpdateRequestBody, subject, previousUPID string) (string, error) {
 	if !validWorkerSubject(subject) {
-		return errors.New("CD-ROM update requires a known task subject")
+		return "", errors.New("CD-ROM update requires a known task subject")
 	}
 
 	req := &updateAsyncRequestBody{UpdateRequestBody: body, BackgroundDelay: updateBackgroundDelay}
@@ -77,10 +86,14 @@ func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody,
 		return nil
 	})
 	if err != nil || id == nil {
-		return err
+		return "", err
 	}
 
-	return c.waitForVMWorker(ctx, *id, subject, "qmconfig")
+	if *id == previousUPID {
+		return "", errors.New("boot correction returned the original media worker")
+	}
+
+	return *id, c.waitForVMWorker(ctx, *id, subject, "qmconfig")
 }
 
 // StrictShutdown dispatches at most one shutdown. The caller must fence the
