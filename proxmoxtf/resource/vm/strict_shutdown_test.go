@@ -77,6 +77,7 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 	}
 
 	var data any
+	var pingBody string
 	const prefix = "nodes/node/qemu/101/"
 
 	worker := strictWorker
@@ -212,12 +213,39 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 	case path == prefix+"agent/ping":
 		require.Equal(f.t, http.MethodPost, method)
 
-		if f.fault == "bad-ping" {
-			data = false
-		}
-
-		if f.fault == "ping" {
+		switch f.fault {
+		case "ping":
 			return errors.New("agent unavailable")
+		case "bad-ping":
+			data = false
+		case "ping-null":
+			data = nil
+		case "ping-empty":
+			data = map[string]any{}
+		case "ping-null-result":
+			data = map[string]any{"result": nil}
+		case "ping-error":
+			data = map[string]any{"result": map[string]any{"error": "failed"}}
+		case "ping-foreign":
+			data = map[string]any{"result": map[string]any{"version": "other"}}
+		case "ping-conflict":
+			data = map[string]any{"result": map[string]any{}, "error": "failed"}
+		case "ping-duplicate":
+			pingBody = `{"data":{"result":null,"result":{}}}`
+		case "ping-duplicate-data":
+			pingBody = `{"data":null,"data":{"result":{}}}`
+		case "ping-envelope":
+			pingBody = `{"data":{"result":{}},"errors":{}}`
+		case "ping-missing":
+			pingBody = `{}`
+		case "ping-case":
+			pingBody = `{"Data":{"result":{}}}`
+		case "ping-scalar":
+			data = map[string]any{"result": true}
+		case "ping-array":
+			data = map[string]any{"result": []any{}}
+		default:
+			data = map[string]any{"result": map[string]any{}}
 		}
 	case path == prefix+"status/shutdown":
 		require.Equal(f.t, http.MethodPost, method)
@@ -311,6 +339,10 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 	raw, err := json.Marshal(map[string]any{"data": data})
 	require.NoError(f.t, err)
 
+	if pingBody != "" {
+		raw = []byte(pingBody)
+	}
+
 	if err := json.Unmarshal(raw, response); err != nil {
 		return fmt.Errorf("decode test response: %w", err)
 	}
@@ -378,7 +410,9 @@ func strictFixture(t *testing.T, fault, op string) (*strictFake, *schema.Resourc
 func TestStrictShutdownFailureStopsSDK(t *testing.T) {
 	for _, op := range []string{"power", "hardware", "delete"} {
 		for _, fault := range []string{
-			"disabled", "pending", "ping", "bad-ping", "lost", "missing", "foreign", "ha", "wrong-user", "status-user", "no-user",
+			"disabled", "pending", "ping", "bad-ping", "ping-null", "ping-empty", "ping-null-result",
+			"ping-error", "ping-foreign", "ping-conflict", "ping-duplicate", "ping-duplicate-data", "ping-envelope",
+			"ping-missing", "ping-case", "ping-scalar", "ping-array", "lost", "missing", "foreign", "ha", "wrong-user", "status-user", "no-user",
 			"timeout", "lost-task", "empty", "mismatch", "warnings", "failed",
 			"unknown", "changed", "running", "unreadable", "pid", "qmp", "locked", "wrong-vm",
 		} {
@@ -399,10 +433,10 @@ func TestStrictShutdownFailureStopsSDK(t *testing.T) {
 
 				want := []string{"POST nodes/node/qemu/101/agent/ping", "POST nodes/node/qemu/101/status/shutdown"}
 
-				switch fault {
-				case "disabled", "pending":
+				switch {
+				case fault == "disabled" || fault == "pending":
 					want = nil
-				case "ping", "bad-ping":
+				case fault == "ping" || fault == "bad-ping" || strings.HasPrefix(fault, "ping-"):
 					want = want[:1]
 				}
 
@@ -448,7 +482,7 @@ func TestStrictShutdownSuccess(t *testing.T) {
 
 	vm := client.Node("node").VM(101)
 	ctx := vms.WithTaskResource(t.Context(), "proxmox_virtual_environment_vm")
-	require.NoError(t, prepareStrictShutdown(ctx, vm, d, false, cfg.TaskSubject()))
+	require.NoError(t, prepareStrictShutdown(ctx, vm, d, false, cfg.TaskSubject(), nil))
 	require.True(t, f.taskOK && f.stopped)
 	require.NoDirExists(t, shutdownFence(101))
 	require.Equal(t, []string{"POST nodes/node/qemu/101/agent/ping", "POST nodes/node/qemu/101/status/shutdown"}, f.writes)

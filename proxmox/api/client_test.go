@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -188,5 +189,63 @@ func TestScopedDeleteAuditDiagnostic(t *testing.T) {
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, http.StatusForbidden, failure.Code)
 		require.Equal(t, tc.message, failure.Message)
+	}
+}
+
+func TestStrictShutdownAcknowledgement(t *testing.T) {
+	t.Parallel()
+
+	const ok = `{"data":{"result":{}}}`
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		accept bool
+	}{
+		{"wrapped", 200, ok, true},
+		{"whitespace", 200, " \n { \"data\" : { \"result\" : { } } }\t\r\n", true},
+		{"empty", 200, "", false},
+		{"incomplete", 200, ok[:len(ok)-1], false},
+		{"trailing", 200, ok + "!", false},
+		{"multiple", 200, ok + "\n" + ok, false},
+		{"read-failed-after-object", 200, ok, false},
+		{"oversized", 200, ok + strings.Repeat(" ", 4096), false},
+		{"accepted", 202, ok, false},
+		{"no-content", 204, "", false},
+		{"partial", 206, ok, false},
+		{"denied", 403, ok, false},
+		{"failed", 500, ok, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			c := &client{auth: dummyAuthenticator{}, conn: &Connection{endpoint: "https://example.invalid", httpClient: newTestClient(func(req *http.Request) *http.Response {
+				calls++
+
+				var body io.Reader = strings.NewReader(tc.body)
+				if tc.name == "read-failed-after-object" {
+					body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+				}
+
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(body), Request: req}
+			})}}
+
+			var ack JSONAcknowledgement
+
+			err := c.DoRequest(t.Context(), http.MethodPost, "agent/ping", nil, &ack)
+			if tc.accept {
+				require.NoError(t, err)
+				// Exact spelling matters. Decoding into a map loses duplicate keys.
+				if ack != ok {
+					t.Fatal("expected the exact compact ping response")
+				}
+			} else {
+				require.Error(t, err)
+			}
+
+			require.Equal(t, 1, calls)
+		})
 	}
 }

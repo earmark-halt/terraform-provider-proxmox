@@ -71,6 +71,14 @@ func (t *vmPowerTracker) startOnce(ctx context.Context, vm *vms.Client, d *schem
 		return errors.New("strict_start requires a confirmed stopped, unlocked, unmanaged VM")
 	}
 
+	if err := t.tray.matches(cfg); err != nil {
+		return err
+	}
+
+	if err := t.tray.verify(ctx, vm, d, status); err != nil {
+		return err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("before strict start: %w", err)
 	}
@@ -121,6 +129,14 @@ func (t *vmPowerTracker) readAfterPower(ctx context.Context, vm *vms.Client, d *
 		(status.Lock != nil && *status.Lock != "") || (status.HA != nil && bool(status.HA.Managed)) {
 		return diag.Errorf("strict_start could not independently confirm the running VM")
 	}
+	if err := t.tray.matches(cfg); err != nil {
+		return diag.FromErr(err)
+	}
+
+	if err := t.tray.verify(ctx, vm, d, status); err != nil {
+		return diag.FromErr(err)
+	}
+
 	if err := d.Set(mkGenerationID, t.startGeneration); err != nil {
 		return diag.FromErr(err)
 	}

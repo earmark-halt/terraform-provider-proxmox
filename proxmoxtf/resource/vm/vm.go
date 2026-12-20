@@ -187,6 +187,7 @@ const (
 	mkAudioDeviceEnabled     = "enabled"
 	mkBIOS                   = "bios"
 	mkCDROM                  = "cdrom"
+	mkReconcileCDBoot        = "reconcile_cdrom_boot_order"
 	mkCDROMEnabled           = "enabled"
 	mkCDROMFileID            = "file_id"
 	mkCDROMInterface         = "interface"
@@ -1725,6 +1726,11 @@ func VM() *schema.Resource {
 			Optional:    true,
 			Default:     dvHookScript,
 		},
+		mkReconcileCDBoot: {
+			Type:        schema.TypeBool,
+			Optional:    true,
+			Description: "Permit one verified correction of an appended ide3 boot entry for a strict data CD-ROM update",
+		},
 		mkStrictStart: {
 			Type:        schema.TypeBool,
 			Description: "Require a verified, single-dispatch qmstart for a stopped VM",
@@ -2002,6 +2008,10 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
+	if err := validateTrayPolicy(d); err != nil {
+		return diag.FromErr(err)
+	}
+
 	if strictStart(d) && d.Get(mkRebootAfterCreation) == true {
 		return diag.Errorf("strict_start requires reboot=false")
 	}
@@ -2136,6 +2146,7 @@ func vmStop(ctx context.Context, vmAPI *vms.Client, d *schema.ResourceData) diag
 }
 
 type vmPowerTracker struct {
+	tray            *trayPowerGuard
 	startDeadline   time.Time
 	startSubject    string
 	startGeneration string
@@ -4504,6 +4515,31 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 		return diag.Errorf("strict_start observed an unexpected running VM. Verify ownership and boot history before continuing")
 	}
 
+	// A refresh must not authorize replacing a foreign ISO or detaching
+	// a different device under the old slot name.
+	priorMedia, _ := cdromFiles(d.Get(mkCDROM).([]any))
+	switch {
+	case strictStart(d) && strictShutdown(d) && vmStatus.Status == "stopped" && !d.IsNewResource() &&
+		installerMedia(priorMedia) && slices.Equal(d.Get(mkBootOrder).([]any), []any{"ide2"}):
+		if err := checkTraySnapshot(ctx, vmAPI, d, vmConfig, vmStatus, "ide2"); err != nil {
+			return diag.FromErr(err)
+		}
+	case d.Get(mkReconcileCDBoot) == true && !d.IsNewResource():
+		if d.Get(mkStarted) == true && vmStatus.Status != "running" {
+			return diag.Errorf("Unexpected power change. Verify the VM before changing the data CD-ROM")
+		}
+
+		if err := checkTraySnapshot(ctx, vmAPI, d, vmConfig, vmStatus, "scsi0"); err != nil {
+			return diag.FromErr(err)
+		}
+	case strictTrayProfile(d):
+		dev := vmConfig.StorageDevices["ide3"]
+		if file, ok := priorMedia["ide3"]; ok && len(priorMedia) == 1 && (file == "none" || trayISO.MatchString(file)) &&
+			(!isOpticalDrive(dev, vmID) || dev.FileVolume != file) {
+			return diag.Errorf("Managed ide3 changed outside the provider. Verify current and pending configuration")
+		}
+	}
+
 	if err := d.Set(mkGenerationID, vmConfig.VMGenerationID); err != nil {
 		return diag.FromErr(err)
 	}
@@ -6341,7 +6377,8 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	starting := strictStart(d) && d.HasChange(mkStarted) && d.Get(mkStarted) == true
 
 	diags := vmApplyUpdate(ctx, d, m)
-	if starting && diags.HasError() {
+	// Preserve the prior binding even if the first generation or fence check failed.
+	if diags.HasError() && (starting || trayPowerChange(d) || strictTrayChange(d) || (strictShutdown(d) && onlyMediaChanged(d))) {
 		d.Partial(true)
 	}
 
@@ -6351,6 +6388,14 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
 		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
+	}
+
+	if err := validateTrayPolicy(d); err != nil {
+		return diag.FromErr(err)
+	}
+
+	if d.Get(mkReconcileCDBoot) == true && d.HasChange(mkBootOrder) {
+		return diag.Errorf("Resolve the previous boot order before enabling CD-ROM boot reconciliation")
 	}
 
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
@@ -6408,9 +6453,8 @@ func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 	}
 
 	if strictShutdown(d) {
-		if onlyMediaChanged(d) {
-			if err := swapStrictMedia(ctx, vmAPI, d, vmConfig); err != nil {
-				d.Partial(true) // Preserve the previous binding if the live change is unconfirmed.
+		if strictTrayChange(d) || (d.Get(mkStarted) == true && onlyMediaChanged(d)) {
+			if err := swapStrictMedia(ctx, vmAPI, d, vmConfig, config.TaskSubject()); err != nil {
 				return diag.FromErr(err)
 			}
 
@@ -6421,7 +6465,13 @@ func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			return vmRead(ctx, d, m)
 		}
 
-		if err := prepareStrictShutdown(ctx, vmAPI, d, false, config.TaskSubject()); err != nil {
+		if trayPowerChange(d) {
+			if err := power.checkTrayPower(ctx, vmAPI, d, vmConfig); err != nil {
+				return diag.FromErr(err)
+			}
+		}
+
+		if err := prepareStrictShutdown(ctx, vmAPI, d, false, config.TaskSubject(), power.tray); err != nil {
 			return diag.FromErr(err)
 		}
 
@@ -6429,6 +6479,10 @@ func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		vmConfig, e = vmAPI.GetVMForWrite(ctx, generation)
 		if e != nil {
 			return diag.FromErr(e)
+		}
+
+		if err := power.tray.matches(vmConfig); err != nil {
+			return diag.FromErr(err)
 		}
 
 		if err := checkManagedFirmware(vmConfig, oldEFI, oldTPM); err != nil {
@@ -7867,7 +7921,7 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 	}
 
 	if strictShutdown(d) {
-		if err := prepareStrictShutdown(ctx, vmAPI, d, true, config.TaskSubject()); err != nil {
+		if err := prepareStrictShutdown(ctx, vmAPI, d, true, config.TaskSubject(), nil); err != nil {
 			return diag.FromErr(err)
 		}
 	} else if stopDiags := legacyStopForDelete(ctx, vmAPI, d); stopDiags != nil {

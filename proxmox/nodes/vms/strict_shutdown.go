@@ -45,19 +45,69 @@ func (c *Client) CreateVMChecked(ctx context.Context, body *CreateRequestBody, s
 	return result.WithError(c.waitForVMWorker(ctx, *upid, subject, "qmcreate"))
 }
 
+// StrictMediaUpdate sends one guarded config request. PVE returns an explicit
+// null for synchronous completion, or the original qmconfig worker. Neither
+// response replaces the caller's independent current and pending checks.
+func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody, subject string) error {
+	if !validWorkerSubject(subject) {
+		return errors.New("CD-ROM update requires a known task subject")
+	}
+
+	req := &updateAsyncRequestBody{UpdateRequestBody: body, BackgroundDelay: updateBackgroundDelay}
+	var id *string
+
+	err := c.recordTask(ctx, "update", req, &id, func() error {
+		var ack api.JSONAcknowledgement
+		if err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), req, &ack); err != nil {
+			return err
+		}
+
+		if ack == `{"data":null}` {
+			return nil
+		}
+
+		var response UpdateAsyncResponseBody
+		if json.Unmarshal([]byte(ack), &response) != nil || response.Data == nil || *response.Data == "" ||
+			string(ack) != `{"data":`+strconv.Quote(*response.Data)+`}` {
+			return errors.New("ambiguous response to CD-ROM update")
+		}
+
+		id = response.Data
+
+		return nil
+	})
+	if err != nil || id == nil {
+		return err
+	}
+
+	return c.waitForVMWorker(ctx, *id, subject, "qmconfig")
+}
+
 // StrictShutdown dispatches at most one shutdown. The caller must fence the
 // operation, bound its context and independently verify the stopped guest.
 func (c *Client) StrictShutdown(ctx context.Context, seconds int, subject string) error {
+	return c.StrictShutdownChecked(ctx, seconds, subject, nil)
+}
+
+// StrictShutdownChecked allows a final read-only preflight after ping, before
+// creating the receipt or submitting the single shutdown request.
+func (c *Client) StrictShutdownChecked(ctx context.Context, seconds int, subject string, preflight func() error) error {
 	if !validWorkerSubject(subject) {
 		return errors.New("strict shutdown requires a known task subject")
 	}
 
-	var ping struct {
-		Data json.RawMessage `json:"data"`
-	}
+	// PVE wraps the empty QMP guest-ping return in a single result field.
+	// A missing result, a null or a second member cannot confirm a ping.
+	var ping api.JSONAcknowledgement
 	if err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("agent/ping"), nil, &ping); err != nil ||
-		(string(ping.Data) != "null" && string(ping.Data) != "{}") {
+		ping != `{"data":{"result":{}}}` {
 		return errors.New("strict shutdown requires a responsive QEMU guest agent")
+	}
+
+	if preflight != nil {
+		if err := preflight(); err != nil {
+			return err
+		}
 	}
 
 	if err := ctx.Err(); err != nil {

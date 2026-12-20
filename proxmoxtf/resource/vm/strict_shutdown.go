@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,13 +31,13 @@ func strictShutdown(d *schema.ResourceData) bool {
 }
 
 func onlyShutdownPolicyChanged(d *schema.ResourceData) bool {
-	if !d.HasChanges(mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate) {
+	if !d.HasChanges(mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate, mkReconcileCDBoot) {
 		return false
 	}
 
 	for key := range VM().Schema {
 		switch key {
-		case mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate:
+		case mkStrictShutdown, mkStrictStart, mkTimeoutShutdownVM, mkStopOnDestroy, mkRebootAfterUpdate, mkReconcileCDBoot:
 			continue
 		default:
 			if d.HasChange(key) {
@@ -148,7 +149,7 @@ func requireOffline(status *vms.GetStatusResponseData) error {
 	return nil
 }
 
-func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.ResourceData, deleting bool, subject string) error {
+func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.ResourceData, deleting bool, subject string, guard *trayPowerGuard) error {
 	seconds := d.Get(mkTimeoutShutdownVM).(int)
 	if seconds <= 0 || int64(seconds) > (1<<63-1)/int64(time.Second) {
 		return errors.New("strict shutdown requires a positive, representable timeout")
@@ -163,6 +164,10 @@ func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.Resour
 	}
 
 	if status.Status == "stopped" {
+		if guard != nil && guard.initial.Status != "stopped" {
+			return errors.New("VM stopped before strict shutdown")
+		}
+
 		return requireOffline(status)
 	}
 
@@ -199,6 +204,14 @@ func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.Resour
 		return err
 	}
 
+	if err := guard.matches(cfg); err != nil {
+		return err
+	}
+
+	if err := guard.matches(current); err != nil {
+		return err
+	}
+
 	if !isAgentConfigEnabled(cfg) || !isAgentConfigEnabled(current) ||
 		(status.AgentEnabled != nil && !bool(*status.AgentEnabled)) {
 		return errors.New("strict shutdown requires an enabled QEMU guest agent")
@@ -206,11 +219,21 @@ func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.Resour
 
 	// Deliberately no deferred removal. An interrupted or ambiguous request
 	// must fence later updates, starts, replacements and deletes as well.
-	if err := vm.StrictShutdown(ctx, seconds, subject); err != nil {
+	var preflight func() error
+	if guard != nil {
+		preflight = func() error { return guard.verify(ctx, vm, d, guard.initial) }
+	}
+
+	if err := vm.StrictShutdownChecked(ctx, seconds, subject, preflight); err != nil {
 		return err
 	}
 
-	if _, err := vm.GetVMForWrite(ctx, generation); err != nil {
+	cfg, err = vm.GetVMForWrite(ctx, generation)
+	if err != nil {
+		return err
+	}
+
+	if err := guard.matches(cfg); err != nil {
 		return err
 	}
 
@@ -220,6 +243,10 @@ func prepareStrictShutdown(ctx context.Context, vm *vms.Client, d *schema.Resour
 	}
 
 	if err := requireOffline(status); err != nil {
+		return err
+	}
+
+	if err := guard.verify(ctx, vm, d, status); err != nil {
 		return err
 	}
 
@@ -255,14 +282,18 @@ func strictActiveConfig(ctx context.Context, vm *vms.Client, generation string) 
 	return current.Data, nil
 }
 
-// A media swap cannot change drive topology or carry an unrelated update.
+// An isolated media edit cannot carry a power transition or another update.
 func onlyMediaChanged(d *schema.ResourceData) bool {
-	if !d.HasChange(mkCDROM) || d.Get(mkStarted) != true {
+	return onlyChanged(d, mkCDROM)
+}
+
+func onlyChanged(d *schema.ResourceData, fields ...string) bool {
+	if !d.HasChanges(fields...) {
 		return false
 	}
 
 	for key, field := range VM().Schema {
-		if key != mkCDROM && (!field.Computed || field.Optional) && d.HasChange(key) {
+		if !slices.Contains(fields, key) && (!field.Computed || field.Optional) && d.HasChange(key) {
 			return false
 		}
 	}
@@ -270,12 +301,26 @@ func onlyMediaChanged(d *schema.ResourceData) bool {
 	return true
 }
 
-func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData, cfg *vms.GetResponseData) error {
+func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData, cfg *vms.GetResponseData, subject string) error {
 	old, next := d.GetChange(mkCDROM)
 	before, _ := cdromFiles(old.([]any))
 
 	after, _ := cdromFiles(next.([]any))
-	if len(before) != len(after) || len(after) != len(next.([]any)) {
+	tray := strictTrayChange(d)
+
+	if len(before) != len(old.([]any)) || len(after) != len(next.([]any)) {
+		return errors.New("ambiguous CD-ROM interfaces")
+	}
+
+	if tray && !validTrayChange(d, before, after) {
+		if len(before) > 1 {
+			return errors.New("remove only the four installer ISOs and change boot from ide2 to scsi0 in a separate stopped update")
+		}
+
+		return errors.New("change only ide3. Add or remove the empty drive while stopped, swap ISO media while running")
+	}
+
+	if !tray && len(before) != len(after) {
 		return errors.New("strict live media changes require unchanged CD-ROM interfaces")
 	}
 
@@ -284,7 +329,11 @@ func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData
 		return err
 	}
 
-	if status.Status != "running" || (status.Lock != nil && *status.Lock != "") ||
+	if d.Get(mkStarted) == false {
+		if err := requireOffline(status); err != nil {
+			return err
+		}
+	} else if status.Status != "running" || (status.Lock != nil && *status.Lock != "") ||
 		(status.HA != nil && bool(status.HA.Managed)) || (status.QMPStatus != nil && *status.QMPStatus != "running") {
 		return errors.New("expected a running unmanaged installer")
 	}
@@ -295,14 +344,20 @@ func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData
 		return err
 	}
 
-	for slot := range after {
-		if _, ok := before[slot]; !ok || !isOpticalDrive(cfg.StorageDevices[slot], vm.VMID) ||
-			!isOpticalDrive(active.StorageDevices[slot], vm.VMID) {
-			return errors.New("strict live media changes require existing optical drives")
+	if tray {
+		if !sameTrayConfig(cfg, active, before, vm.VMID) || cfg.Digest == nil || *cfg.Digest == "" || subject == "" {
+			return errors.New("unverified current or effective CD-ROM configuration, digest or task subject")
+		}
+	} else {
+		for slot := range after {
+			if _, ok := before[slot]; !ok || !isOpticalDrive(cfg.StorageDevices[slot], vm.VMID) ||
+				!isOpticalDrive(active.StorageDevices[slot], vm.VMID) {
+				return errors.New("strict live media changes require existing optical drives")
+			}
 		}
 	}
 
-	state, err := verifiedMediaSwap(ctx, vm, d, status, before, after, next.([]any))
+	state, err := verifiedMediaSwap(ctx, vm, d, status, before, after, cfg.Digest, subject)
 	if err != nil {
 		return err
 	}

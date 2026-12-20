@@ -27,6 +27,9 @@ func mediaFence(id int) string {
 }
 
 type mediaSnapshot struct {
+	status  *vms.GetStatusResponseData
+	active  string
+	config  *vms.GetResponseData
 	digest  string
 	pending string
 	state   []any
@@ -35,10 +38,12 @@ type mediaSnapshot struct {
 
 func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 	generation string, order []string, blocks []any, expected map[string]string,
-	initial *vms.GetStatusResponseData,
+	initial *vms.GetStatusResponseData, tray bool,
 ) (mediaSnapshot, error) {
 	var snap mediaSnapshot
-	if generation == "" || len(order) == 0 || initial.PID == nil || *initial.PID <= 0 || initial.Uptime == nil {
+
+	offline := tray && initial.Status == "stopped"
+	if generation == "" || len(order) == 0 || (!offline && (initial.PID == nil || *initial.PID <= 0 || initial.Uptime == nil || *initial.Uptime < 0)) {
 		return snap, errors.New("missing installer identity or boot order")
 	}
 
@@ -58,7 +63,12 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		return snap, err
 	}
 
-	if current.BootOrder == nil || current.BootOrder.Order == nil || !slices.Equal(*current.BootOrder.Order, order) {
+	if current.BootOrder == nil || current.BootOrder.Order == nil {
+		return snap, errors.New("missing active boot order")
+	}
+
+	snap.active = "order=" + strings.Join(*current.BootOrder.Order, ";")
+	if !slices.Equal(*current.BootOrder.Order, order) && (!offline || snap.active != "order=scsi0;ide3") {
 		return snap, errors.New("unexpected active boot order")
 	}
 
@@ -85,12 +95,18 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		}
 
 		seen[item.Key] = true
-		if _, managed := expected[item.Key]; !managed && item.Key != "digest" {
+
+		_, managed := expected[item.Key]
+		if tray && (managed || item.Key == "ide3" || item.Key == "scsi0") && !samePendingDrive(item, current) {
+			return snap, errors.New("device conflicts with pending view")
+		}
+
+		if !managed && item.Key != "digest" && item.Key != "boot" {
 			snap.other[item.Key] = item.Value
 		}
 
 		if item.Key == "boot" {
-			if item.Value != "order="+strings.Join(order, ";") {
+			if item.Value != snap.active {
 				return snap, errors.New("conflicting current boot value")
 			}
 
@@ -109,7 +125,31 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		return snap, errors.New("missing boot in pending view")
 	}
 
-	effective := "order=" + strings.Join(order, ";")
+	if tray {
+		for slot := range expected {
+			if !seen[slot] {
+				return snap, errors.New("missing optical drive in pending view")
+			}
+		}
+
+		if !seen["scsi0"] || snap.other["vmgenid"] != generation || !sameTrayConfig(cfg, current, expected, vm.VMID) {
+			return snap, errors.New("inconsistent current, effective or pending CD-ROM configuration")
+		}
+		// Compare every other decoded setting across the operation, including
+		// devices which the pending endpoint may not enumerate.
+		rest := *current
+		rest.Digest = nil
+		rest.BootOrder = nil
+
+		rest.StorageDevices = maps.Clone(current.StorageDevices)
+		for slot := range expected {
+			delete(rest.StorageDevices, slot)
+		}
+
+		snap.config = &rest
+	}
+
+	effective := snap.active
 	if snap.pending != "" {
 		effective = snap.pending
 	}
@@ -123,13 +163,18 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 		return snap, err
 	}
 
-	if last.Digest == nil || *last.Digest != snap.digest {
+	if last.Digest == nil || *last.Digest != snap.digest || (tray && !reflect.DeepEqual(cfg, last)) {
 		return snap, errors.New("configuration changed during media verification")
 	}
 
 	status, err := vm.GetVMStatus(ctx)
 	if err != nil {
 		return snap, err
+	}
+
+	snap.status = status
+	if offline {
+		return snap, requireOffline(status)
 	}
 
 	if status.Status != "running" || status.PID == nil || *status.PID != *initial.PID ||
@@ -142,7 +187,7 @@ func readMediaSnapshot(ctx context.Context, vm *vms.Client,
 }
 
 func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceData,
-	initial *vms.GetStatusResponseData, before, after map[string]string, next []any,
+	initial *vms.GetStatusResponseData, before, after map[string]string, originalDigest *string, subject string,
 ) ([]any, error) {
 	generation := d.Get(mkGenerationID).(string)
 
@@ -151,15 +196,29 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 		order = append(order, key.(string))
 	}
 
-	old, _ := d.GetChange(mkCDROM)
+	tray := strictTrayChange(d)
+	old, requested := d.GetChange(mkCDROM)
+	next := requested.([]any)
 
-	pre, err := readMediaSnapshot(ctx, vm, generation, order, old.([]any), before, initial)
+	// validTrayChange permits a boot change only on complete installer removal.
+	installExit := tray && d.HasChange(mkBootOrder)
+
+	priorOrder := order
+	if installExit {
+		priorOrder = []string{"ide2"}
+	}
+
+	pre, err := readMediaSnapshot(ctx, vm, generation, priorOrder, old.([]any), before, initial, tray)
 	if err != nil {
 		return nil, err
 	}
 
-	if pre.pending != "" {
-		return nil, errors.New("existing pending boot change")
+	if pre.pending != "" || pre.active != "order="+strings.Join(priorOrder, ";") {
+		return nil, errors.New("existing boot order conflict")
+	}
+
+	if tray && (originalDigest == nil || pre.digest != *originalDigest) {
+		return nil, errors.New("configuration changed before CD-ROM update")
 	}
 
 	if maps.Equal(before, after) {
@@ -176,22 +235,38 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 	}
 
 	body := &vms.UpdateRequestBody{Digest: &pre.digest}
-	updateCDROMs(body, before, after)
 
-	if err := dispatchMediaOnce(ctx, vm, body); err != nil {
+	body.Delete = updateCDROMs(body, before, after)
+	if installExit {
+		body.Boot = &vms.CustomBoot{Order: &order}
+	}
+
+	dispatch := func(req *vms.UpdateRequestBody) error {
+		if tray {
+			return vm.StrictMediaUpdate(ctx, req, subject)
+		}
+
+		return dispatchMediaOnce(ctx, vm, req)
+	}
+
+	if err := dispatch(body); err != nil {
 		return nil, err
 	}
 
-	post, err := readMediaSnapshot(ctx, vm, generation, order, next, after, initial)
+	post, err := readMediaSnapshot(ctx, vm, generation, order, next, after, pre.status, tray)
 	if err != nil {
 		return nil, err
 	}
 
-	if !reflect.DeepEqual(pre.other, post.other) {
-		return nil, errors.New("unrelated active VM change")
+	if !reflect.DeepEqual(pre.other, post.other) || !reflect.DeepEqual(pre.config, post.config) || (tray && pre.digest == post.digest) {
+		return nil, errors.New("unexpected configuration or unchanged digest after media update")
 	}
 
-	if post.pending != "" {
+	if installExit {
+		if post.pending != "" || post.active != "order=scsi0" {
+			return nil, errors.New("unconfirmed boot order after installer removal")
+		}
+	} else if post.pending != "" || post.active != pre.active {
 		// Only one changed drive and exactly that one appended entry can qualify.
 		var changed []string
 
@@ -201,23 +276,40 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 			}
 		}
 
-		if len(changed) != 1 || slices.Contains(order, changed[0]) ||
-			post.pending != "order="+strings.Join(order, ";")+";"+changed[0] || post.digest == pre.digest {
-			return nil, errors.New("unattributed pending boot change")
+		if len(changed) != 1 || slices.Contains(order, changed[0]) || post.digest == pre.digest ||
+			(tray && d.Get(mkReconcileCDBoot) != true) {
+			return nil, errors.New("CD-ROM boot change not authorized. Reconcile current and pending configuration")
 		}
 
-		if err := dispatchMediaOnce(ctx, vm, &vms.UpdateRequestBody{Digest: &post.digest, Revert: new("boot")}); err != nil {
+		appended := pre.active + ";" + changed[0]
+
+		fix := &vms.UpdateRequestBody{Digest: &post.digest}
+		switch {
+		case post.active == pre.active && post.pending == appended:
+			fix.Revert = new("boot")
+		case tray && initial.Status == "stopped" && len(before) == 0 && post.active == appended && post.pending == "":
+			// On a stopped VM an added empty tray can immediately alter boot.
+			// Revert only affects pending keys, so restore the pinned order.
+			fix.Boot = &vms.CustomBoot{Order: &order}
+		default:
+			return nil, errors.New("unattributed boot change")
+		}
+
+		if err := dispatch(fix); err != nil {
 			return nil, err
 		}
 
-		post, err = readMediaSnapshot(ctx, vm, generation, order, next, after, initial)
+		final, err := readMediaSnapshot(ctx, vm, generation, order, next, after, post.status, tray)
 		if err != nil {
 			return nil, err
 		}
 
-		if post.pending != "" || !reflect.DeepEqual(pre.other, post.other) {
-			return nil, errors.New("boot revert not confirmed")
+		if final.pending != "" || final.active != pre.active || !reflect.DeepEqual(pre.other, final.other) ||
+			!reflect.DeepEqual(pre.config, final.config) || (tray && final.digest == post.digest) {
+			return nil, errors.New("boot correction not confirmed")
 		}
+
+		post = final
 	}
 
 	if err := ctx.Err(); err != nil {

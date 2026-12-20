@@ -591,6 +591,9 @@ output "ubuntu_vm_public_key" {
     from `false` to `true` converts an existing VM to a template in place.
     Converting a template back to a regular VM is not supported (defaults to
     `false`).
+- `reconcile_cdrom_boot_order` - (Optional) Permit one verified boot correction
+    for the strict data drive described under [Strict shutdown](#strict-shutdown).
+    Disabled unless explicitly enabled.
 - `strict_start` - (Optional) Verify a single VM start request and its original task (defaults to `false`). See [Strict start](#strict-start).
 - `strict_shutdown` - (Optional) Require verified guest-agent shutdown for running VMs before offline updates and deletion (defaults to `false`). See [Strict shutdown](#strict-shutdown).
 - `stop_on_destroy` - (Optional) Whether to stop rather than shutdown on VM destroy (defaults to `false`)
@@ -784,8 +787,49 @@ on refresh if the agent is configured but has not started.
 For a guarded live swap or ejection (file_id = "none"), keep the existing
 boot order and use an exclusive writer. The provider checks VM generation,
 PID, uptime, drives, current and pending boot order, and configuration digest.
-With no preexisting pending changes it may revert only boot, once, if the
-sole pending change appends exactly the single changed drive. It uses the
+When the installer shuts itself down, refresh its stopped state before
+removing media. With both strict policies, a stopped VM with four ISO
+drives on `ide0` through `ide3` and `boot_order = ["ide2"]` can transition
+to no optical drives and `boot_order = ["scsi0"]` in a single apply.
+Keep `started = false` and leave `reconcile_cdrom_boot_order` unset or false. The
+provider checks the four original media and sends a single guarded request
+to delete all four drives and set boot. Pending changes or an unclear
+outcome block further work. Start the OS in a separate apply.
+
+For a single data drive on `ide3` with both strict policies and an explicit
+`boot_order = ["scsi0"]`, leave `reboot`, `reboot_after_update` and
+`stop_on_destroy` false. Keep all other devices unchanged. Apply each step
+separately. After the first disk-only start and confirmed shutdown, add
+a `cdrom` block with `interface = "ide3"` and `file_id = "none"` while
+stopped. Start the VM.
+Set only `file_id` to a storage ISO, then to `"none"` to eject it. To remove
+the drive, shut down the VM first and remove the empty block in a later apply.
+Adding or removing IDE hardware while running is refused before dispatch.
+
+In this profile an unexpected boot change blocks further work by default.
+With an exclusive writer, set `reconcile_cdrom_boot_order = true` separately
+to allow one correction after a confirmed write. The only eligible change
+is a new `order=scsi0;ide3`. The provider reverts only a pending boot entry,
+or restores `order=scsi0` if adding the empty drive while stopped changed
+the active order without any pending change. It checks the new digest and
+reads back current, effective and pending configuration after each write.
+A previously queued change, a different device or a lost response cannot
+authorize a correction. This option also checks the drive and boot order
+on refresh.
+
+When both strict policies are enabled and the boot order is scsi0, apply
+power changes separately with either no optical drive or one empty ide3.
+The provider verifies current, effective and pending configuration even
+with `reconcile_cdrom_boot_order = false`. Only reads are added. A power
+change never authorizes a boot correction. Configuration must stay stable
+from the first read during apply through verification of the original task.
+The provider repeats the checks before start or after the shutdown ping.
+A change after the final read can race the power request. Keep an exclusive
+writer and reconcile any unresolved start or shutdown before proceeding.
+
+For other strict live swaps with no existing pending changes, the provider
+may revert only boot, once, if the sole pending change appends exactly
+the single changed drive. It uses the
 new digest and verifies the result. Concurrent identical edits cannot be
 attributed by PVE. Exclude other writers during this operation. Retain
 media-<vmid>.pending after an ambiguous write until independently reconciled.
@@ -803,6 +847,12 @@ ambiguous fields are rejected. The provider requires the same UPID in
 every status response, terminal `OK` and a fresh stopped status within
 `timeout_shutdown_vm`. HA-managed guests are unsupported. There is no
 fallback to Stop, ACPI or reboot.
+
+Strict ping requires HTTP 200 and exactly `{"data":{"result":{}}}` apart
+from JSON whitespace, with a 4 KiB limit. On PVE 9.3, `VM.GuestAgent.Audit`
+on this VM suffices for ping. A denied request, null, missing result,
+duplicate field or malformed response leaves the guard in place before
+shutdown. Upgrading does not retire guards from earlier attempts.
 
 If `shutdown-<vmid>.pending` remains in `PROXMOX_VE_SHUTDOWN_DIR`, halt
 automation. Verify ownership, the original receipt, task outcome and actual

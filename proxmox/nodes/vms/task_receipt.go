@@ -182,9 +182,15 @@ func (r *taskReceipt) response(id *string, requestErr error) error {
 // requestTask records the original response before the first status read.
 // If interrupted after the first sync, the pending receipt remains ambiguous.
 func (c *Client) requestTask(ctx context.Context, operation, method, path string, body, response any, id **string) error {
+	return c.recordTask(ctx, operation, body, id, func() error {
+		return c.DoRequest(ctx, method, path, body, response)
+	})
+}
+
+func (c *Client) recordTask(ctx context.Context, operation string, body any, id **string, dispatch func() error) error {
 	dir := os.Getenv("PROXMOX_VE_TASK_DIR")
 	if dir == "" {
-		return c.DoRequest(ctx, method, path, body, response)
+		return dispatch()
 	}
 
 	receipt := c.receipt(ctx, operation, body)
@@ -195,7 +201,7 @@ func (c *Client) requestTask(ctx context.Context, operation, method, path string
 	}
 
 	*id = nil
-	requestErr := c.DoRequest(ctx, method, path, body, response)
+	requestErr := dispatch()
 	err = receipt.response(*id, requestErr)
 	saveErr := receipt.save(f)
 

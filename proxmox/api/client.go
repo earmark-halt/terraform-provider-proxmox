@@ -268,6 +268,45 @@ func WithoutReadRetries(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noReadRetryKey{}, true)
 }
 
+// JSONAcknowledgement requests a complete HTTP 200 document up to 4 KiB.
+// Preserve member order, duplicate keys and spelling for an exact comparison.
+type JSONAcknowledgement string
+
+// UnmarshalJSON removes only insignificant JSON whitespace.
+func (a *JSONAcknowledgement) UnmarshalJSON(raw []byte) error {
+	*a = ""
+
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return fmt.Errorf("invalid JSON acknowledgement: %w", err)
+	}
+
+	*a = JSONAcknowledgement(compact.String())
+
+	return nil
+}
+
+func (a *JSONAcknowledgement) read(res *http.Response) error {
+	if res.StatusCode != http.StatusOK {
+		return errors.New("expected HTTP 200 for acknowledgement")
+	}
+
+	// A streaming Decode would accept a second value or a truncated body
+	// after the first complete object. Require EOF within the bound.
+	const limit = 4096
+
+	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return fmt.Errorf("read JSON acknowledgement: %w", err)
+	}
+
+	if len(raw) > limit {
+		return errors.New("oversized JSON acknowledgement")
+	}
+
+	return a.UnmarshalJSON(raw)
+}
+
 // DoRequest performs a HTTP request against a JSON API endpoint.
 func (c *client) DoRequest(
 	ctx context.Context,
@@ -401,6 +440,10 @@ func (c *client) DoRequest(
 	err = validateResponseCode(res)
 	if err != nil {
 		return err
+	}
+
+	if ack, ok := responseBody.(*JSONAcknowledgement); ok {
+		return ack.read(res)
 	}
 
 	//nolint:nestif
