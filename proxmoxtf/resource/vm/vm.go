@@ -2006,6 +2006,10 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 }
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if mediaRecoveryEnabled() {
+		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+	}
+
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
 
 	if err := validateTrayPolicy(d); err != nil {
@@ -4464,6 +4468,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 		return diag.FromErr(err)
 	}
 
+	if mediaRecoveryEnabled() {
+		return recoverMedia(api.WithoutReadRetries(ctx), d, client, vmID)
+	}
+
 	if err := checkShutdownFence(d, vmID); err != nil {
 		return diag.FromErr(err)
 	}
@@ -6372,6 +6380,11 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if mediaRecoveryEnabled() {
+		d.Partial(true)
+		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+	}
+
 	// An error must not commit a requested false-to-true transition. Otherwise a
 	// fresh plan could adopt a concurrent boot without a verified qmstart.
 	starting := strictStart(d) && d.HasChange(mkStarted) && d.Get(mkStarted) == true
@@ -7860,6 +7873,10 @@ func vmRefreshPendingDiskConfig(
 }
 
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if mediaRecoveryEnabled() {
+		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+	}
+
 	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {
 		return diag.Errorf("Unverified VM %s after a partial create. Verify ownership before recovering state through import", d.Id())
 	}

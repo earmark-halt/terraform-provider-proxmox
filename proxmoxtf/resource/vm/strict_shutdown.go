@@ -80,6 +80,12 @@ func privateShutdownDir(key string) (string, error) {
 
 // Receipts rotate per run. The exclusion directory must survive those rotations.
 func checkShutdownFence(d *schema.ResourceData, id int) error {
+	return checkVMFences(d, id, nil)
+}
+
+// Only a verified read may present the original media guard. All power
+// and delete guards still apply, including those created during the read.
+func checkVMFences(d *schema.ResourceData, id int, media os.FileInfo) error {
 	strict := strictShutdown(d) || strictStart(d)
 	if !strict && os.Getenv(shutdownDir) == "" {
 		return nil
@@ -110,7 +116,12 @@ func checkShutdownFence(d *schema.ResourceData, id int) error {
 		return errors.New("unresolved strict start. Reconcile the original task and VM before any further operation")
 	}
 
-	if _, err := os.Lstat(mediaFence(id)); !errors.Is(err, os.ErrNotExist) {
+	current, statErr := os.Lstat(mediaFence(id))
+	if media != nil {
+		if statErr != nil || !os.SameFile(media, current) || current.Mode().Perm() != 0o700 {
+			return errors.New("media guard changed during recovery")
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return errors.New("unresolved media change. Reconcile current and pending configuration before continuing")
 	}
 

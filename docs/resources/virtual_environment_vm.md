@@ -861,6 +861,66 @@ reconciliation. A receipt showing `accepted` records dispatch only.
 Replacing the guard directory defeats protection. The local guard cannot
 control other writers or prove guest filesystem integrity.
 
+### Recover a completed media change after a lost response
+
+Use this only with exclusive control and an independently verified result.
+Pause automation and retain the original state binding, private backup,
+receipts and `media-<vmid>.pending` directory. A transport error leaves the
+original request unresolved. Check the original operation and any worker
+independently. A matching configuration alone cannot identify a worker.
+If a request could still complete, stop here. Never retry the update,
+delete the binding or create a substitute marker to allow a refresh.
+
+For an existing VM with both strict policies, automatic reboots, forced
+stop and boot correction must be disabled. The supported transitions are
+removing the four installer ISOs and moving boot from ide2 to scsi0 while
+stopped, adding or removing an empty ide3 while stopped, and inserting or
+ejecting a data ISO in an existing ide3 while running. Every final boot
+order must be exactly scsi0. Compare the original plan and pre-operation
+identity with current and effective configuration, pending rows and power
+status. Require stable identity, the exact intended media, unchanged other
+hardware and no pending changes. Keep the original guard directory and a
+separate new receipt directory for each invocation.
+
+For this VM alone, set `PROXMOX_VE_MEDIA_RECOVERY` to a URL-encoded query
+string for the independently confirmed result. Use the following fields
+once each. Keep the values private.
+
+- `node`, `vmid`, `vmgenid` identify the original binding. Use the verified
+  post-change configuration `digest` (40 lowercase hex digits).
+- `pid` is 0 for a stopped VM. For a running VM provide the original PID
+  and `min_uptime` in positive whole seconds from before the request.
+- `ide3` is the intended ISO file ID, `none` for an empty drive or
+  `absent` for no drive. Include the exact volume ID of every other disk
+  under its slot name, including `scsi0`. Include `efidisk0`, `tpmstate0`
+  and the SMBIOS `uuid` when present. Omit disk options such as size.
+
+An example for adding an empty drive to a stopped guest with only scsi0
+is shown below. Replace every value with independently checked evidence.
+
+```text
+node=n1&vmid=101&vmgenid=11111111-1111-4111-8111-111111111111&digest=0123456789abcdef0123456789abcdef01234567&pid=0&ide3=none&scsi0=local-lvm%3Avm-101-disk-0
+```
+
+1. Review a fresh `tofu plan -refresh-only` in a root isolated to this
+   VM. Only the intended `cdrom` change and, for installer removal,
+   `boot_order` may change. This mode blocks SDKv2 VM writes and leaves
+   unrelated state attributes untouched. Other resource types are outside
+   its scope.
+2. With the same recovery values and a fresh receipt directory, run
+   `tofu apply -refresh-only` and review the fresh plan before approval.
+   Keep the guard active. A saved plan can be stale at apply time.
+3. Unset the variable. Check the persisted state, policies and live VM
+   again against the original evidence. Only then retire the specific
+   media marker under exclusive control. Run fresh refresh-only and
+   ordinary plans with `-detailed-exitcode`. Stop on any discrepancy.
+
+The provider sends only reads during this recovery and leaves the guard
+in place even after success. Without the recovery setting an unresolved
+guard still blocks refresh and mutation. A successful refresh establishes
+the observed configuration only. It cannot prove task attribution, guest
+use of the ISO or uninterrupted execution between observations.
+
 ## Qemu guest agent
 
 Qemu-guest-agent is an application which can be installed inside guest VM, see
