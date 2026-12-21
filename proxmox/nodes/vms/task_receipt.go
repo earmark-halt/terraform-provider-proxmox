@@ -56,7 +56,7 @@ func (c *Client) receipt(ctx context.Context, operation string, body any) taskRe
 
 	switch req := body.(type) {
 	case *CreateRequestBody:
-		// UpdateRequestBody aliases CreateRequestBody. Config POSTs are wrapped.
+		// Strict config POSTs also use this type because UpdateRequestBody aliases CreateRequestBody.
 		if operation == "create" {
 			r.VMID = req.VMID
 		}

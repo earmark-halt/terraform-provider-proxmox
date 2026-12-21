@@ -44,6 +44,7 @@ func (*trayAPI) TaskSubject() string { return "fixture@local" }
 func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, response any) error {
 	a.t.Helper()
 	const base = "nodes/node/qemu/101/"
+	const worker = "UPID:node:00000001:00000002:00000003:qmconfig:101:fixture@local:"
 	const scsi = "local-lvm:vm-101-disk-0,size=8G"
 	cfg := map[string]any{"digest": "before", "vmgenid": "generation", "boot": "order=scsi0", "scsi0": scsi}
 
@@ -130,7 +131,7 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 		got, err := query.Values(body)
 		require.NoError(a.t, err)
 
-		want := url.Values{"digest": {"before"}, "background_delay": {"5"}}
+		want := url.Values{"digest": {"before"}}
 
 		switch {
 		case a.installer:
@@ -148,6 +149,10 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 		if a.fault == "lost" {
 			return errors.New("lost config response")
 		}
+
+		data = worker
+	case "GET nodes/node/tasks/" + url.PathEscape(worker) + "/status":
+		data = map[string]any{"upid": worker, "node": "node", "id": "101", "type": "qmconfig", "user": "fixture@local", "status": "stopped", "exitstatus": "OK"}
 	default:
 		a.t.Fatalf("unexpected request %s %s", method, path)
 	}

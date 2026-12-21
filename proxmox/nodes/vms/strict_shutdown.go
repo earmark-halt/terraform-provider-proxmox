@@ -45,9 +45,8 @@ func (c *Client) CreateVMChecked(ctx context.Context, body *CreateRequestBody, s
 	return result.WithError(c.waitForVMWorker(ctx, *upid, subject, "qmcreate"))
 }
 
-// StrictMediaUpdate sends one guarded config request. PVE returns an explicit
-// null for synchronous completion, or the original qmconfig worker. Neither
-// response replaces the caller's independent current and pending checks.
+// StrictMediaUpdate sends one guarded config request and verifies its original
+// qmconfig worker. The caller still checks current and pending configuration.
 func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody, subject string) error {
 	_, err := c.StrictMediaUpdateAfter(ctx, body, subject, "")
 
@@ -56,23 +55,19 @@ func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody,
 
 // StrictMediaUpdateAfter verifies the original qmconfig worker and returns
 // its UPID. A separate boot correction cannot reuse the first response.
-// A synchronous acknowledgement has no worker and returns an empty ID.
 func (c *Client) StrictMediaUpdateAfter(ctx context.Context, body *UpdateRequestBody, subject, previousUPID string) (string, error) {
 	if !validWorkerSubject(subject) {
 		return "", errors.New("CD-ROM update requires a known task subject")
 	}
 
-	req := &updateAsyncRequestBody{UpdateRequestBody: body, BackgroundDelay: updateBackgroundDelay}
+	// Omit background_delay. Even a successful fast worker can otherwise
+	// return null, losing the only unambiguous link to this request.
 	var id *string
 
-	err := c.recordTask(ctx, "update", req, &id, func() error {
+	err := c.recordTask(ctx, "update", body, &id, func() error {
 		var ack api.JSONAcknowledgement
-		if err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), req, &ack); err != nil {
+		if err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), body, &ack); err != nil {
 			return err
-		}
-
-		if ack == `{"data":null}` {
-			return nil
 		}
 
 		var response UpdateAsyncResponseBody
@@ -85,7 +80,7 @@ func (c *Client) StrictMediaUpdateAfter(ctx context.Context, body *UpdateRequest
 
 		return nil
 	})
-	if err != nil || id == nil {
+	if err != nil {
 		return "", err
 	}
 

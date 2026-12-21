@@ -175,7 +175,8 @@ func recoveryBinding(t *testing.T, prior string, running bool, diff *terraform.I
 	}
 
 	switch prior {
-	case "installer":
+	case "installer", "shutdown-only":
+		attrs[mkStrictStart] = strconv.FormatBool(prior == "installer")
 		attrs["boot_order.0"] = "ide2"
 
 		attrs["cdrom.#"] = "4"
@@ -341,12 +342,12 @@ func (a *installerUpdateAPI) DoRequest(ctx context.Context, method, path string,
 		a.writes++
 		switch a.writes {
 		case 1:
-			require.Equal(a.t, url.Values{"ide3": {"file=" + recoveredISO + ",media=cdrom,"}, "digest": {verifiedDigest}, "background_delay": {"5"}}, form)
+			require.Equal(a.t, url.Values{"ide3": {"file=" + recoveredISO + ",media=cdrom,"}, "digest": {verifiedDigest}}, form)
 			a.target = recoveredISO
 			a.fault = "pending"
 			a.digest = "second"
 		case 2:
-			require.Equal(a.t, url.Values{"revert": {"boot"}, "digest": {"second"}, "background_delay": {"5"}}, form)
+			require.Equal(a.t, url.Values{"revert": {"boot"}, "digest": {"second"}}, form)
 			a.fault = ""
 			a.digest = "final"
 		default:
@@ -358,8 +359,15 @@ func (a *installerUpdateAPI) DoRequest(ctx context.Context, method, path string,
 		}
 
 		data = fmt.Sprintf(worker, a.writes)
-		if a.failure == "reused" {
+		switch {
+		case a.failure == "reused":
 			data = fmt.Sprintf(worker, 1)
+		case a.failure == "null" && a.writes == 1, a.failure == "fix-null" && a.writes == 2:
+			data = nil
+		case a.failure == "empty" && a.writes == 1, a.failure == "fix-empty" && a.writes == 2:
+			data = ""
+		case a.failure == "foreign" && a.writes == 1, a.failure == "fix-foreign" && a.writes == 2:
+			data = strings.Replace(fmt.Sprintf(worker, a.writes), "!test", "!other", 1)
 		}
 	case strings.HasPrefix(path, "nodes/node/tasks/"):
 		require.Equal(a.t, "GET", method)
@@ -389,35 +397,48 @@ func TestStrictInstallerSwapWorkers(t *testing.T) {
 		fault         string
 		writes, polls int
 	}{
-		{"ok", 2, 2}, {"lost", 1, 0}, {"lost-fix", 2, 1}, {"token", 1, 1}, {"fix-token", 2, 2}, {"reused", 2, 1},
+		{"ok", 2, 2},
+		{"lost", 1, 0},
+		{"lost-fix", 2, 1},
+		{"token", 1, 1},
+		{"fix-token", 2, 2},
+		{"reused", 2, 1},
+		{"null", 1, 0},
+		{"fix-null", 2, 1},
+		{"empty", 1, 0},
+		{"fix-empty", 2, 1},
+		{"foreign", 1, 0},
+		{"fix-foreign", 2, 1},
 	} {
-		t.Run(tc.fault, func(t *testing.T) {
-			t.Setenv(shutdownDir, privateGuardDir(t))
-			t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
-			const prior = "local:iso/part3.iso"
-			client := &installerUpdateAPI{mediaReadAPI: &mediaReadAPI{t: t, installer: true, pid: 333, target: prior}, failure: tc.fault}
-			config, err := proxmoxtf.NewProviderConfiguration(client, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
-			require.NoError(t, err)
+		for _, binding := range []string{"installer", "shutdown-only"} {
+			t.Run(binding+"/"+tc.fault, func(t *testing.T) {
+				t.Setenv(shutdownDir, privateGuardDir(t))
+				t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+				const prior = "local:iso/part3.iso"
+				client := &installerUpdateAPI{mediaReadAPI: &mediaReadAPI{t: t, installer: true, pid: 333, target: prior}, failure: tc.fault}
+				config, err := proxmoxtf.NewProviderConfiguration(client, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
+				require.NoError(t, err)
 
-			diff := &terraform.InstanceDiff{Attributes: map[string]*terraform.ResourceAttrDiff{
-				"cdrom.1.file_id": {Old: prior, New: recoveredISO},
-			}}
-			d := recoveryBinding(t, "installer", true, diff)
-			diags := vmUpdate(t.Context(), d, config)
-			require.Equal(t, tc.fault != "ok", diags.HasError(), "%v", diags)
-			require.Equal(t, tc.writes, client.writes)
-			require.Equal(t, tc.polls, client.polls)
+				diff := &terraform.InstanceDiff{Attributes: map[string]*terraform.ResourceAttrDiff{
+					"cdrom.1.file_id": {Old: prior, New: recoveredISO},
+				}}
+				d := recoveryBinding(t, binding, true, diff)
+				diags := vmUpdate(t.Context(), d, config)
+				require.Equal(t, tc.fault != "ok", diags.HasError(), "%v", diags)
+				require.Equal(t, tc.writes, client.writes)
+				require.Equal(t, tc.polls, client.polls)
 
-			if tc.fault == "ok" {
-				require.NoDirExists(t, mediaFence(101))
-				return
-			}
+				if tc.fault == "ok" {
+					require.NoDirExists(t, mediaFence(101))
+					return
+				}
 
-			require.DirExists(t, mediaFence(101))
-			t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
-			require.True(t, vmUpdate(t.Context(), recoveryBinding(t, "installer", true, diff), config).HasError())
-			require.Equal(t, tc.writes, client.writes)
-			require.Equal(t, tc.polls, client.polls)
-		})
+				require.DirExists(t, mediaFence(101))
+				t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+				require.True(t, vmUpdate(t.Context(), recoveryBinding(t, binding, true, diff), config).HasError())
+				require.Equal(t, tc.writes, client.writes)
+				require.Equal(t, tc.polls, client.polls)
+			})
+		}
 	}
 }

@@ -212,9 +212,8 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 	}
 
 	tray := strictTrayChange(d)
-	// An installer swap keeps ide2 boot and its existing pending-only
-	// correction rule. Check the full inventory and both workers just as
-	// strictly as for a data tray.
+	// Check the full inventory for this installer as for a data tray.
+	// Every guarded swap must verify its own workers regardless of layout.
 	installer := strictStart(d) && slices.Equal(order, []string{"ide2"}) &&
 		installerMedia(before) && installerMedia(after) && before["ide3"] != after["ide3"] &&
 		before["ide0"] == after["ide0"] && before["ide1"] == after["ide1"] && before["ide2"] == after["ide2"]
@@ -264,20 +263,8 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 		body.Boot = &vms.CustomBoot{Order: &order}
 	}
 
-	var worker string
-
-	dispatch := func(req *vms.UpdateRequestBody) error {
-		if !checked {
-			return dispatchMediaOnce(ctx, vm, req)
-		}
-
-		var err error
-		worker, err = vm.StrictMediaUpdateAfter(ctx, req, subject, worker)
-
-		return err
-	}
-
-	if err := dispatch(body); err != nil {
+	worker, err := vm.StrictMediaUpdateAfter(ctx, body, subject, "")
+	if err != nil {
 		return nil, err
 	}
 
@@ -323,7 +310,7 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 			return nil, errors.New("unattributed boot change")
 		}
 
-		if err := dispatch(fix); err != nil {
+		if _, err := vm.StrictMediaUpdateAfter(ctx, fix, subject, worker); err != nil {
 			return nil, err
 		}
 
@@ -349,14 +336,4 @@ func verifiedMediaSwap(ctx context.Context, vm *vms.Client, d *schema.ResourceDa
 	}
 
 	return post.state, syncShutdownDir()
-}
-
-// A failed request might have applied the media change. Never redispatch it.
-func dispatchMediaOnce(ctx context.Context, vm *vms.Client, body *vms.UpdateRequestBody) error {
-	id, err := vm.UpdateVMAsync(ctx, body)
-	if err != nil || id == nil || *id == "" {
-		return err
-	}
-
-	return vm.Tasks().WaitForTask(ctx, *id).Err()
 }

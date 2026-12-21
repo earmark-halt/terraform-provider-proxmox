@@ -140,3 +140,40 @@ func TestWorkerMismatchDoesNotChangeTaskID(t *testing.T) {
 	assert.Equal(t, receiptID, result.UPID())
 	assert.EqualValues(t, 1, writes.Load())
 }
+
+// A quick worker may finish during background_delay and produce a null
+// response. Only ordinary updates may accept that acknowledgement.
+func TestMediaUpdateDispatch(t *testing.T) {
+	t.Setenv("PROXMOX_VE_TASK_DIR", t.TempDir())
+
+	for _, strict := range []bool{false, true} {
+		var calls atomic.Int32
+		c := dispatchClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "/api2/json/qemu/100/config", r.URL.Path)
+			assert.NoError(t, r.ParseForm())
+			assert.Equal(t, "boot", r.PostForm.Get("revert"))
+			assert.Equal(t, "next", r.PostForm.Get("digest"))
+
+			if strict {
+				assert.False(t, r.Form.Has("background_delay"))
+			} else {
+				assert.Equal(t, []string{"5"}, r.Form["background_delay"])
+			}
+
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil}))
+		})
+
+		body := &UpdateRequestBody{Revert: new("boot"), Digest: new("next")}
+		if strict {
+			require.Error(t, c.StrictMediaUpdate(t.Context(), body, "user@pve!token"))
+		} else {
+			id, err := c.UpdateVMAsync(t.Context(), body)
+			require.NoError(t, err)
+			require.Nil(t, id)
+		}
+
+		require.EqualValues(t, 1, calls.Load())
+	}
+}

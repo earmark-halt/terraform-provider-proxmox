@@ -86,6 +86,8 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 	}
 
 	destroy := strings.Replace(worker, "qmshutdown", "qmdestroy", 1)
+	const swap = "UPID:node:00000001:00000002:00000003:qmconfig:101:fixture@local:"
+	const correction = "UPID:node:00000004:00000002:00000003:qmconfig:101:fixture@local:"
 
 	switch {
 	case path == "pools" && method == http.MethodGet:
@@ -111,7 +113,9 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 			require.Equal(f.t, "after", values.Get("digest"))
 			require.Empty(f.t, values.Get("boot"))
 			require.Empty(f.t, values.Get("ide3"))
+			require.False(f.t, values.Has("background_delay"))
 			f.reverted = true
+			data = correction
 
 			break
 		}
@@ -123,7 +127,19 @@ func (f *strictFake) DoRequest(ctx context.Context, method, path string, body, r
 		require.Equal(f.t, "snapshot", values.Get("digest"))
 		require.Contains(f.t, values.Get("ide3"), "local:iso/next.iso")
 		require.Empty(f.t, values.Get("delete"))
+		require.False(f.t, values.Has("background_delay"))
 		f.fault = "swapped"
+		data = swap
+	case path == "nodes/node/tasks/"+url.PathEscape(swap)+"/status" || path == "nodes/node/tasks/"+url.PathEscape(correction)+"/status":
+		require.Equal(f.t, http.MethodGet, method)
+
+		id := swap
+		if f.reverted {
+			id = correction
+		}
+
+		require.Equal(f.t, "nodes/node/tasks/"+url.PathEscape(id)+"/status", path)
+		data = map[string]any{"upid": id, "node": "node", "id": "101", "type": "qmconfig", "user": "fixture@local", "status": "stopped", "exitstatus": "OK"}
 	case path == prefix+"pending":
 		item := map[string]any{"key": "boot", "value": "order=scsi0"}
 		if f.fault == "swapped" && !f.reverted && f.pendingBoot != "" {

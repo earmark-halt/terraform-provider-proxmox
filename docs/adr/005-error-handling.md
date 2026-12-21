@@ -283,8 +283,12 @@ worker. The provider sends it with `background_delay`, so PVE waits a few second
   error, so `WithRetryIf` decides whether it is retried
 - Otherwise PVE returns the task ID and the provider waits for the task
 
-Do not send the `POST` without `background_delay`. The worker of a quick update then exits during a later request and
-can make that request's own worker start fail with "got no worker upid". Containers have only the synchronous `PUT`.
+Keep `background_delay` for ordinary `UpdateVM` requests. Without it, a quick worker can exit during a later request
+and cause "got no worker upid". Containers have only the synchronous `PUT`.
+
+Guarded SDKv2 media changes deliberately omit this parameter to retain the original `qmconfig` worker ID.
+They wait for that exact worker to succeed before checking the VM and considering a separate boot correction.
+Any dispatch failure, including "got no worker upid", leaves the guard in place and prevents automatic retries.
 
 Common retry predicates:
 

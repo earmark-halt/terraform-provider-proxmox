@@ -832,11 +832,21 @@ may revert only boot, once, if the sole pending change appends exactly
 the single changed drive. It uses the new digest and verifies the result.
 This includes a running four-ISO installer booting only from `ide2` when
 just the ISO on `ide3` changes. The disk-boot option
-`reconcile_cdrom_boot_order` stays false for this installer. With both
-strict policies, the provider checks each returned `qmconfig` UPID,
-VM, node, full principal and terminal `OK`. A boot correction requires
-a distinct worker if both replies contain UPIDs. An explicit synchronous
-null reply has no worker. A lost reply never authorizes a correction.
+`reconcile_cdrom_boot_order` stays false for this installer.
+
+Guarded media updates omit `background_delay` on each POST. The provider
+requires the original `qmconfig` UPID and checks the VM, node, full
+principal and terminal `OK` before proceeding. A separate boot correction
+uses the newly read digest and must return a different UPID. A null,
+empty, lost or ambiguous response blocks further writes, including
+correction after an unconfirmed media change.
+
+Earlier releases sent `background_delay=5`. A fast worker could finish
+within that interval and produce a synchronous `data: null` response.
+An old `no_upid` receipt does not mean that no worker ran. Two workers
+may have the same user, VM and start second. Never assign them to requests
+by history order. Ordinary updates retain their existing delay and
+response handling.
 
 PVE cannot distinguish identical edits by concurrent writers. Exclude
 other writers during this operation. Retain `media-<vmid>.pending` after
