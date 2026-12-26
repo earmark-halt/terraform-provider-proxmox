@@ -175,13 +175,18 @@ func recoveryBinding(t *testing.T, prior string, running bool, diff *terraform.I
 	}
 
 	switch prior {
-	case "installer", "shutdown-only":
-		attrs[mkStrictStart] = strconv.FormatBool(prior == "installer")
+	case "installer", "shutdown-only", "three":
+		attrs[mkStrictStart] = strconv.FormatBool(prior != "shutdown-only")
 		attrs["boot_order.0"] = "ide2"
 
-		attrs["cdrom.#"] = "4"
+		slots := []int{0, 3, 2, 1}
+		if prior == "three" {
+			slots = []int{2, 0, 1}
+		}
+
+		attrs["cdrom.#"] = strconv.Itoa(len(slots))
 		// The changed slot is deliberately not the last list element.
-		for i, slot := range []int{0, 3, 2, 1} {
+		for i, slot := range slots {
 			attrs[fmt.Sprintf("cdrom.%d.interface", i)] = fmt.Sprintf("ide%d", slot)
 			attrs[fmt.Sprintf("cdrom.%d.file_id", i)] = fmt.Sprintf("local:iso/part%d.iso", slot)
 		}
@@ -198,12 +203,48 @@ func recoveryBinding(t *testing.T, prior string, running bool, diff *terraform.I
 	return d
 }
 
+func TestStrictThreeISORejectsLiveSwap(t *testing.T) {
+	t.Setenv(shutdownDir, privateGuardDir(t))
+	t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+	// This fixture fails the test on any request other than a read.
+	client := &mediaReadAPI{t: t, installer: true, pid: 333, target: "absent"}
+	config, err := proxmoxtf.NewProviderConfiguration(client, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
+	require.NoError(t, err)
+
+	diff := &terraform.InstanceDiff{Attributes: map[string]*terraform.ResourceAttrDiff{
+		"cdrom.1.file_id": {Old: "local:iso/part0.iso", New: recoveredISO},
+	}}
+	d := recoveryBinding(t, "three", true, diff)
+	require.True(t, strictTrayChange(d))
+	require.True(t, vmUpdate(t.Context(), d, config).HasError())
+	require.NoDirExists(t, mediaFence(101))
+}
+
+func TestStrictThreeISORecoveryScope(t *testing.T) {
+	t.Parallel()
+
+	for _, running := range []bool{true, false} {
+		d := recoveryBinding(t, "three", running, nil)
+		for _, target := range []string{recoveredISO, "none", "absent"} {
+			boot, next := recoveryTransition(d, target)
+			if !running && target == "absent" {
+				require.Equal(t, "scsi0", boot)
+			} else {
+				require.Empty(t, boot)
+			}
+
+			require.Empty(t, next)
+		}
+	}
+}
+
 func TestStrictMediaRecovery(t *testing.T) {
 	for _, tc := range []struct {
 		name, prior, target string
 		pid                 int
 	}{
 		{"installer", "installer", "absent", 0},
+		{"three", "three", "absent", 0},
 		{"swap", "installer", recoveredISO, 333},
 		{"add", "absent", "none", 0},
 		{"attach", "none", recoveredISO, 333},

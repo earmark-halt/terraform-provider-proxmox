@@ -32,7 +32,7 @@ type trayAPI struct {
 
 	t         *testing.T
 	attached  bool
-	installer bool
+	installer int
 	running   bool
 	pings     int
 	fault     string
@@ -61,13 +61,17 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 		}
 	}
 
-	if a.attached && a.installer {
+	if a.attached && a.installer > 0 {
 		cfg["boot"] = "order=ide2"
-		for i := range 4 {
+		for i := range a.installer {
 			cfg[fmt.Sprintf("ide%d", i)] = fmt.Sprintf("local:iso/part%d.iso,media=cdrom", i)
 		}
 	} else if a.attached {
 		cfg["ide3"] = fixtureTray + ",media=cdrom"
+	}
+
+	if a.fault == "foreign" {
+		cfg["ide0"] = "local:iso/other.iso,media=cdrom"
 	}
 
 	if a.fault == "occupied" {
@@ -93,6 +97,10 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 	switch method + " " + path {
 	case "GET " + base + "status/current":
 		data = map[string]any{"status": "stopped", "vmid": 101, "pid": pid, "uptime": 0}
+		if a.fault == "wrong-id" || a.fault == "post-id" && a.writes > 0 {
+			data.(map[string]any)["vmid"] = 102
+		}
+
 		if a.running {
 			data = map[string]any{"status": "running", "vmid": 101, "pid": 333, "uptime": 90}
 		}
@@ -134,8 +142,13 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 		want := url.Values{"digest": {"before"}}
 
 		switch {
-		case a.installer:
+		case a.installer > 0:
 			want.Set("delete", "ide0,ide1,ide2,ide3")
+
+			if a.installer == 3 {
+				want.Set("delete", "ide0,ide1,ide2")
+			}
+
 			want.Set("boot", "order=scsi0")
 		case a.attached:
 			want.Set("delete", "ide3")
@@ -150,7 +163,9 @@ func (a *trayAPI) DoRequest(_ context.Context, method, path string, body, respon
 			return errors.New("lost config response")
 		}
 
-		data = worker
+		if a.fault != "null" {
+			data = worker
+		}
 	case "GET nodes/node/tasks/" + url.PathEscape(worker) + "/status":
 		data = map[string]any{"upid": worker, "node": "node", "id": "101", "type": "qmconfig", "user": "fixture@local", "status": "stopped", "exitstatus": "OK"}
 	default:
@@ -249,65 +264,81 @@ func TestStrictShutdownEmptyTray(t *testing.T) {
 }
 
 func TestStrictInstallerRemoval(t *testing.T) {
-	for _, fault := range []string{"ok", "lost", "boot", "pending", "occupied", "start", "shutdown", "other", "default-reboot-policy"} {
-		t.Run(fault, func(t *testing.T) {
-			t.Setenv(shutdownDir, privateGuardDir(t))
-			t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
-			a := &trayAPI{t: t, attached: true, installer: true, fault: fault}
-			cfg, err := proxmoxtf.NewProviderConfiguration(a, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
-			require.NoError(t, err)
+	for _, count := range []int{3, 4} {
+		for _, fault := range []string{
+			"ok", "lost", "boot", "pending", "null", "wrong-id", "post-id", "foreign", "duplicate",
+			"wrong-slot", "wrong-order", "empty", "occupied", "start", "shutdown", "other", "default-reboot-policy",
+		} {
+			t.Run(fmt.Sprintf("%d/%s", count, fault), func(t *testing.T) {
+				t.Setenv(shutdownDir, privateGuardDir(t))
+				t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+				a := &trayAPI{t: t, attached: true, installer: count, fault: fault}
+				cfg, err := proxmoxtf.NewProviderConfiguration(a, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
+				require.NoError(t, err)
 
-			attrs := map[string]string{
-				"id": "101", mkVMID: "101", mkNodeName: "node", mkGenerationID: "generation", mkStarted: "false",
-				mkStrictStart: "true", mkStrictShutdown: "true", mkRebootAfterUpdate: "false",
-				"boot_order.#": "1", "boot_order.0": "ide2", "cdrom.#": "4",
-			}
-			diff := &terraform.InstanceDiff{
-				RawConfig: cty.ObjectVal(map[string]cty.Value{mkBootOrder: cty.ListVal([]cty.Value{cty.StringVal("scsi0")})}),
-				Attributes: map[string]*terraform.ResourceAttrDiff{
-					"cdrom.#": {Old: "4", New: "0"}, "boot_order.0": {Old: "ide2", New: "scsi0"},
-				},
-			}
-
-			for i := range 4 {
-				for key, value := range map[string]string{"interface": fmt.Sprintf("ide%d", i), "file_id": fmt.Sprintf("local:iso/part%d.iso", i)} {
-					path := fmt.Sprintf("cdrom.%d.%s", i, key)
-					attrs[path] = value
-					diff.Attributes[path] = &terraform.ResourceAttrDiff{Old: value, NewRemoved: true}
+				attrs := map[string]string{
+					"id": "101", mkVMID: "101", mkNodeName: "node", mkGenerationID: "generation", mkStarted: "false",
+					mkStrictStart: "true", mkStrictShutdown: "true", mkRebootAfterUpdate: "false",
+					"boot_order.#": "1", "boot_order.0": "ide2", "cdrom.#": fmt.Sprint(count),
 				}
-			}
+				diff := &terraform.InstanceDiff{
+					RawConfig: cty.ObjectVal(map[string]cty.Value{mkBootOrder: cty.ListVal([]cty.Value{cty.StringVal("scsi0")})}),
+					Attributes: map[string]*terraform.ResourceAttrDiff{
+						"cdrom.#": {Old: fmt.Sprint(count), New: "0"}, "boot_order.0": {Old: "ide2", New: "scsi0"},
+					},
+				}
 
-			switch fault {
-			case "start":
-				diff.Attributes[mkStarted] = &terraform.ResourceAttrDiff{Old: "false", New: "true"}
-			case "shutdown":
-				attrs[mkStarted] = "true"
-				diff.Attributes[mkStarted] = &terraform.ResourceAttrDiff{Old: "true", New: "false"}
-			case "other":
-				diff.Attributes[mkName] = &terraform.ResourceAttrDiff{New: "other"}
-			case "default-reboot-policy":
-				attrs[mkRebootAfterUpdate] = "true"
-			}
+				for i := range count {
+					for key, value := range map[string]string{"interface": fmt.Sprintf("ide%d", i), "file_id": fmt.Sprintf("local:iso/part%d.iso", i)} {
+						path := fmt.Sprintf("cdrom.%d.%s", i, key)
+						attrs[path] = value
+						diff.Attributes[path] = &terraform.ResourceAttrDiff{Old: value, NewRemoved: true}
+					}
+				}
 
-			d, err := schema.InternalMap(VM().Schema).Data(&terraform.InstanceState{ID: "101", Attributes: attrs}, diff)
-			require.NoError(t, err)
-			diags := vmUpdate(t.Context(), d, cfg)
+				switch fault {
+				case "duplicate":
+					attrs["cdrom.0.interface"] = "ide1"
+				case "wrong-slot":
+					attrs["cdrom.0.interface"] = "sata0"
+				case "empty":
+					attrs["cdrom.0.file_id"] = "none"
+				case "wrong-order":
+					attrs["boot_order.0"] = "ide1"
+					diff.Attributes["boot_order.0"].Old = "ide1"
+				case "start":
+					diff.Attributes[mkStarted] = &terraform.ResourceAttrDiff{Old: "false", New: "true"}
+				case "shutdown":
+					attrs[mkStarted] = "true"
+					diff.Attributes[mkStarted] = &terraform.ResourceAttrDiff{Old: "true", New: "false"}
+				case "other":
+					diff.Attributes[mkName] = &terraform.ResourceAttrDiff{New: "other"}
+				case "default-reboot-policy":
+					attrs[mkRebootAfterUpdate] = "true"
+				}
 
-			switch fault {
-			case "ok", "default-reboot-policy":
-				require.False(t, diags.HasError(), "%v", diags)
-				require.Equal(t, 1, a.writes)
-				require.Empty(t, d.Get(mkCDROM))
-				require.NoDirExists(t, mediaFence(101))
-			case "lost", "boot", "pending":
-				require.True(t, diags.HasError())
-				require.Equal(t, 1, a.writes)
-				require.DirExists(t, mediaFence(101))
-			default:
-				require.True(t, diags.HasError())
-				require.Zero(t, a.writes)
-			}
-		})
+				d, err := schema.InternalMap(VM().Schema).Data(&terraform.InstanceState{ID: "101", Attributes: attrs}, diff)
+				require.NoError(t, err)
+				require.True(t, strictTrayChange(d))
+
+				diags := vmUpdate(t.Context(), d, cfg)
+
+				switch fault {
+				case "ok", "default-reboot-policy":
+					require.False(t, diags.HasError(), "%v", diags)
+					require.Equal(t, 1, a.writes)
+					require.Empty(t, d.Get(mkCDROM))
+					require.NoDirExists(t, mediaFence(101))
+				case "lost", "boot", "pending", "null", "post-id":
+					require.True(t, diags.HasError())
+					require.Equal(t, 1, a.writes)
+					require.DirExists(t, mediaFence(101))
+				default:
+					require.True(t, diags.HasError())
+					require.Zero(t, a.writes)
+				}
+			})
+		}
 	}
 }
 

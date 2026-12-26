@@ -787,14 +787,19 @@ on refresh if the agent is configured but has not started.
 For a guarded live swap or ejection (file_id = "none"), keep the existing
 boot order and use an exclusive writer. The provider checks VM generation,
 PID, uptime, drives, current and pending boot order, and configuration digest.
-When the installer shuts itself down, refresh its stopped state before
-removing media. With both strict policies, a stopped VM with four ISO
-drives on `ide0` through `ide3` and `boot_order = ["ide2"]` can transition
-to no optical drives and `boot_order = ["scsi0"]` in a single apply.
-Keep `started = false` and leave `reconcile_cdrom_boot_order` unset or false. The
-provider checks the four original media and sends a single guarded request
-to delete all four drives and set boot. Pending changes or an unclear
-outcome block further work. Start the OS in a separate apply.
+When the installer shuts itself down, refresh its stopped state and check
+for an empty plan. With both strict policies, the supported installer
+layouts for removal are exactly three ISOs on `ide0`, `ide1`, `ide2`
+(with `ide3` absent) or four ISOs on `ide0` through `ide3`. Both require
+`boot_order = ["ide2"]`. In a separate apply remove every CD-ROM block
+and explicitly set `boot_order = ["scsi0"]`. Keep `started = false`,
+leave `reconcile_cdrom_boot_order` unset or false and change nothing else.
+
+The provider checks the original slots and ISO files, then sends one
+digest-guarded request to remove those drives and set boot. It verifies
+the original task and the resulting disk-only boot order with no pending
+changes. An unclear outcome blocks further work. Start the OS in another
+apply. The three-drive layout does not support a live swap.
 
 For a single data drive on `ide3` with both strict policies and an explicit
 `boot_order = ["scsi0"]`, leave `reboot`, `reboot_after_update` and
@@ -900,9 +905,14 @@ directory and use a separate new receipt directory for each invocation.
 | Original operation | Required power | Final boot order |
 | --- | --- | --- |
 | Replace only the ISO on ide3 in a four-ISO installer | Running throughout | ide2 only |
-| Remove all four installer drives and change boot to disk | Stopped | scsi0 only |
+| Remove all three or all four installer drives and change boot to disk | Stopped | scsi0 only |
 | Add or remove one empty ide3 | Stopped | scsi0 only |
 | Insert or eject a data ISO in an existing ide3 | Running throughout | scsi0 only |
+
+For stopped installer removal, verify the original layout above, absence
+of all optical drives afterwards and disk-only boot in both views. Supply
+`pid=0` and `ide3=absent` for either layout. The original binding determines
+which drives were removed.
 
 For the running installer the prior state must already have four ISO
 drives on `ide0` through `ide3`, `started = true` and only `ide2` in

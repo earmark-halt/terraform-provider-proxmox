@@ -48,12 +48,12 @@ func recoveryTransition(d *schema.ResourceData, target string) (string, []any) {
 	running := d.Get(mkStarted) == true
 	prior := before["ide3"]
 
-	if installerMedia(before) && slices.Equal(order, []any{"ide2"}) {
-		if !running && target == "absent" {
-			return "scsi0", nil
-		}
+	if !running && target == "absent" && slices.Equal(order, []any{"ide2"}) && offlineInstallerMedia(before) {
+		return "scsi0", nil
+	}
 
-		if !running || target == prior || !trayISO.MatchString(target) {
+	if running && installerMedia(before) && slices.Equal(order, []any{"ide2"}) {
+		if target == prior || !trayISO.MatchString(target) {
 			return "", nil
 		}
 

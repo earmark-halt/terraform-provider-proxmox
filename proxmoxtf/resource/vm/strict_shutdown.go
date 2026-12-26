@@ -325,7 +325,7 @@ func swapStrictMedia(ctx context.Context, vm *vms.Client, d *schema.ResourceData
 
 	if tray && !validTrayChange(d, before, after) {
 		if len(before) > 1 {
-			return errors.New("remove only the four installer ISOs and change boot from ide2 to scsi0 in a separate stopped update")
+			return errors.New("remove the complete set of three or four installer ISOs and change boot from ide2 to scsi0 in a separate stopped update")
 		}
 
 		return errors.New("change only ide3. Add or remove the empty drive while stopped, swap ISO media while running")

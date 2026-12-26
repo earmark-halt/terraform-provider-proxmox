@@ -73,7 +73,14 @@ func strictTrayChange(d *schema.ResourceData) bool {
 	_, has := after["ide3"]
 
 	prior, _ := d.GetChange(mkBootOrder)
-	if installerMedia(before) && len(after) == 0 && slices.Equal(prior.([]any), []any{"ide2"}) {
+	fromInstaller := slices.Equal(prior.([]any), []any{"ide2"})
+	// Catch partial, live and mixed changes as well. A three-drive
+	// installer has no ide3 to trigger the data tray guard below.
+	if len(old.([]any)) == 3 && (fromInstaller || len(after) == 0 && strictTrayProfile(d)) {
+		return true
+	}
+
+	if installerMedia(before) && len(after) == 0 && fromInstaller {
 		return true
 	}
 
@@ -81,9 +88,14 @@ func strictTrayChange(d *schema.ResourceData) bool {
 		(len(before) <= 1 || len(after) <= 1)
 }
 
+// Live replacement requires an existing fourth drive on ide3.
 func installerMedia(files map[string]string) bool {
-	return len(files) == 4 && trayISO.MatchString(files["ide0"]) && trayISO.MatchString(files["ide1"]) &&
-		trayISO.MatchString(files["ide2"]) && trayISO.MatchString(files["ide3"])
+	return len(files) == 4 && offlineInstallerMedia(files)
+}
+
+func offlineInstallerMedia(files map[string]string) bool {
+	return (len(files) == 3 || len(files) == 4 && trayISO.MatchString(files["ide3"])) &&
+		trayISO.MatchString(files["ide0"]) && trayISO.MatchString(files["ide1"]) && trayISO.MatchString(files["ide2"])
 }
 
 func validTrayChange(d *schema.ResourceData, before, after map[string]string) bool {
@@ -93,7 +105,7 @@ func validTrayChange(d *schema.ResourceData, before, after map[string]string) bo
 
 	// One offline request removes the complete installer set and pins the
 	// OS disk. The guest must already have stopped before planning.
-	if installerMedia(before) && len(after) == 0 {
+	if offlineInstallerMedia(before) && len(after) == 0 {
 		prior, _ := d.GetChange(mkBootOrder)
 
 		return d.Get(mkStarted) == false && d.Get(mkReconcileCDBoot) != true &&

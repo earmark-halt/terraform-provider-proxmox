@@ -4528,7 +4528,7 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	priorMedia, _ := cdromFiles(d.Get(mkCDROM).([]any))
 	switch {
 	case strictStart(d) && strictShutdown(d) && vmStatus.Status == "stopped" && !d.IsNewResource() &&
-		installerMedia(priorMedia) && slices.Equal(d.Get(mkBootOrder).([]any), []any{"ide2"}):
+		offlineInstallerMedia(priorMedia) && slices.Equal(d.Get(mkBootOrder).([]any), []any{"ide2"}):
 		if err := checkTraySnapshot(ctx, vmAPI, d, vmConfig, vmStatus, "ide2"); err != nil {
 			return diag.FromErr(err)
 		}
