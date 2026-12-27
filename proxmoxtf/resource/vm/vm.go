@@ -2006,8 +2006,8 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 }
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
-	if mediaRecoveryEnabled() {
-		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
+		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
 	}
 
 	ctx = vms.WithTaskResource(ctx, "proxmox_virtual_environment_vm")
@@ -4468,6 +4468,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 		return diag.FromErr(err)
 	}
 
+	if networkRecoveryEnabled() {
+		return recoverNetwork(api.WithoutReadRetries(ctx), d, client, vmID)
+	}
+
 	if mediaRecoveryEnabled() {
 		return recoverMedia(api.WithoutReadRetries(ctx), d, client, vmID)
 	}
@@ -4481,6 +4485,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	vmNodeName, err := client.Cluster().GetVMNodeName(ctx, vmID)
 	if err != nil && !errors.Is(err, cluster.ErrVMDoesNotExist) {
 		return diag.FromErr(err)
+	}
+
+	if vmNodeName != nil && *vmNodeName != d.Get(mkNodeName) && guardNetworkBinding(d) {
+		return diag.Errorf("Unexpected VM node for the strict network binding")
 	}
 
 	if vmNodeName != nil && *vmNodeName != d.Get(mkNodeName).(string) {
@@ -4516,6 +4524,11 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	vmStatus, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	// A refresh must not turn a foreign NIC into authorization to remove it.
+	if guardNetworkBinding(d) && !networkMatchesBinding(d, vmConfig) {
+		return diag.Errorf("Network devices changed outside the provider. Verify the original network binding")
 	}
 
 	// Refresh must not silently adopt a first boot performed by another actor.
@@ -6380,9 +6393,9 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
-	if mediaRecoveryEnabled() {
+	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
 		d.Partial(true)
-		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
 	}
 
 	// An error must not commit a requested false-to-true transition. Otherwise a
@@ -6391,7 +6404,8 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 
 	diags := vmApplyUpdate(ctx, d, m)
 	// Preserve the prior binding even if the first generation or fence check failed.
-	if diags.HasError() && (starting || trayPowerChange(d) || strictTrayChange(d) || (strictShutdown(d) && onlyMediaChanged(d))) {
+	if diags.HasError() && (starting || strictNetworkChange(d) || trayPowerChange(d) ||
+		strictTrayChange(d) || (strictShutdown(d) && onlyMediaChanged(d))) {
 		d.Partial(true)
 	}
 
@@ -6463,6 +6477,10 @@ func vmApplyUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 
 	if strictStart(d) && d.Get(mkStarted) == true && d.HasChange(mkStrictStart) && d.Get(mkStrictStart) == true && !d.HasChange(mkStarted) {
 		return diag.Errorf("enable strict_start while the VM is stopped")
+	}
+
+	if strictNetworkChange(d) {
+		return updateStrictNetwork(ctx, d, vmAPI, vmConfig, config.TaskSubject())
 	}
 
 	if strictShutdown(d) {
@@ -7873,8 +7891,8 @@ func vmRefreshPendingDiskConfig(
 }
 
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
-	if mediaRecoveryEnabled() {
-		return diag.Errorf("SDKv2 VM writes are disabled during media recovery")
+	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
+		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
 	}
 
 	if d.Get(mkGenerationID).(string) == vms.UnverifiedGeneration {

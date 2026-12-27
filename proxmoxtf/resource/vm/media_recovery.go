@@ -186,7 +186,7 @@ func recoverMedia(ctx context.Context, d *schema.ResourceData, client proxmox.Cl
 		return diag.Errorf("media recovery requires the original private media guard")
 	}
 
-	if err = checkVMFences(d, id, marker); err != nil {
+	if err = checkVMFences(d, id, marker, nil); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -231,7 +231,7 @@ func recoverMedia(ctx context.Context, d *schema.ResourceData, client proxmox.Cl
 		return diag.FromErr(err)
 	}
 
-	if err = checkVMFences(d, id, marker); err != nil {
+	if err = checkVMFences(d, id, marker, nil); err != nil {
 		return diag.FromErr(err)
 	}
 

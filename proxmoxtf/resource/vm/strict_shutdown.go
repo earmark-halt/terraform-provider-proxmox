@@ -80,12 +80,12 @@ func privateShutdownDir(key string) (string, error) {
 
 // Receipts rotate per run. The exclusion directory must survive those rotations.
 func checkShutdownFence(d *schema.ResourceData, id int) error {
-	return checkVMFences(d, id, nil)
+	return checkVMFences(d, id, nil, nil)
 }
 
-// Only a verified read may present the original media guard. All power
+// Only a verified read may present the matching configuration guard. All power
 // and delete guards still apply, including those created during the read.
-func checkVMFences(d *schema.ResourceData, id int, media os.FileInfo) error {
+func checkVMFences(d *schema.ResourceData, id int, media, nic os.FileInfo) error {
 	strict := strictShutdown(d) || strictStart(d)
 	if !strict && os.Getenv(shutdownDir) == "" {
 		return nil
@@ -123,6 +123,15 @@ func checkVMFences(d *schema.ResourceData, id int, media os.FileInfo) error {
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return errors.New("unresolved media change. Reconcile current and pending configuration before continuing")
+	}
+
+	current, statErr = os.Lstat(networkFence(id))
+	if nic != nil {
+		if statErr != nil || !os.SameFile(nic, current) || !current.Mode().IsRegular() || current.Mode().Perm() != 0o600 {
+			return errors.New("network guard changed during verification")
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return errors.New("unresolved network change. Verify the original task and configuration before continuing")
 	}
 
 	if _, err := os.Lstat(deleteFence(id)); !errors.Is(err, os.ErrNotExist) {

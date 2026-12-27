@@ -496,7 +496,7 @@ output "ubuntu_vm_public_key" {
 - `migrate` - (Optional) Migrate the VM on node change instead of re-creating
     it (defaults to `false`).
 - `name` - (Optional) The virtual machine name. Must be a valid DNS name.
-- `network_device` - (Optional) A network device (multiple blocks supported).
+- `network_device` - (Optional) A network device (multiple blocks supported). See [Strict network changes](#strict-network-changes) when both strict power options are enabled.
     - `bridge` - (Optional) The name of the network bridge (defaults to `vmbr0`).
     - `disconnected` - (Optional) Whether to disconnect the network device from the network (defaults to `false`).
     - `enabled` - (Optional, **Deprecated**) Whether to enable the network device (defaults to `true`). Remove the `network_device` block from your configuration instead of setting `enabled = false`.
@@ -763,6 +763,108 @@ actual power state independently. Never infer success from another task or
 from a running VM alone. Retire the marker only after reconciliation.
 Recreating the guard directory or using a different directory defeats this
 protection. Unrelated external starts and HA actions are outside its scope.
+
+## Strict network changes
+
+With both `strict_start` and `strict_shutdown` enabled, an SDKv2 VM update
+that changes `network_device` must be a separate operation on a stopped
+VM. The supported transitions are an explicit empty list to one virtio
+`net0` and the reverse. Mixed changes, live updates, in-place replacement
+and additional cards are refused. Enabling or disabling the policies in
+the same update cannot bypass the guard. Other modes retain the normal
+network update behavior. There is no new resource argument or state
+migration.
+
+Use a single writer and the two private directories described under
+[Strict shutdown](#strict-shutdown). Keep `PROXMOX_VE_SHUTDOWN_DIR`
+stable across all processes and use a fresh `PROXMOX_VE_TASK_DIR` for
+each invocation. Start with a verified binding, no CD-ROMs, no pending
+changes and a clean plan. Confirm the VM generation, all disk volumes,
+SMBIOS UUID if present, stopped power and exact network inventory. Record
+the current configuration digest independently before each operation.
+
+Keep these arguments unchanged in the VM resource.
+
+```hcl
+started                    = false
+strict_start               = true
+strict_shutdown            = true
+stop_on_destroy            = false
+reboot                     = false
+reboot_after_update        = false
+reconcile_cdrom_boot_order = false
+boot_order                 = ["scsi0"]
+```
+
+For attachment, replace `network_device = []` with one block. The bridge
+and MAC below are examples. Choose an existing isolated bridge and an
+unused unicast MAC. Verify isolation and effective firewall policy
+independently. The provider checks the configured bridge and firewall
+flag. It cannot prove the bridge topology or connectivity.
+
+```hcl
+network_device {
+  model       = "virtio"
+  bridge      = "br-test"
+  mac_address = "02:00:00:00:01:01"
+  firewall    = true
+}
+```
+
+Leave VLANs, trunks, queue count, MTU, rate limiting and link-down unset.
+Raw QEMU arguments and PCI passthrough are outside this profile. For
+removal, replace the entire block with **`network_device = []`**.
+Omitting the argument can retain devices because the list is computed.
+Review a new plan for each direction. Only the network device and its
+computed outputs may change. Apply no power change with this update.
+
+The provider checks the binding, power, current and effective configuration
+and pending rows. It posts either `net0` or `delete=net0` with the observed
+digest. It omits `background_delay`, verifies the original `qmconfig`
+UPID, full principal and terminal success, then reads the result again.
+The digest must change, both boot views must remain `order=scsi0`, and
+all configuration outside `net0` and the digest must be unchanged.
+There is no retry, PXE selection, automatic boot correction or power
+request. The digest is a configuration precondition. External power
+actions can race the last status read. Check for empty refresh-only and
+ordinary plans before a separate power operation.
+
+### Recover a completed network change
+
+On any uncertainty stop automation. Keep the original state, plan,
+receipts and private `network-<vmid>.pending` file. The file binds both
+network inventories, VM identity, original digest and the rest of the
+configuration to the request. Never recreate it. Older builds cannot
+enforce this guard.
+
+Independently establish completion and rule out any outstanding work.
+Check the original task if its ID was received. Do not infer an ID from
+task history or from a matching configuration. If the outcome, ownership
+or original digest remains uncertain, stop. This procedure cannot resolve
+a failed or unapplied change, a different device, extra pending changes
+or an unexpected boot order.
+
+1. Keep the original strict binding and desired HCL. Use an isolated root
+   containing just this VM. Verify the same generation, UUID, volumes,
+   stopped power, disk-only boot, exact intended result and no pending
+   changes. Record the final digest separately.
+2. Set `PROXMOX_VE_NETWORK_RECOVERY` to a URL-encoded query with exactly
+   one of each field below. Leave `PROXMOX_VE_MEDIA_RECOVERY` unset.
+
+   | Field | Independently verified value |
+   | --- | --- |
+   | `node`, `vmid`, `vmgenid` | Original node, numeric VM ID and generation |
+   | `pid` | `0` |
+   | `before`, `digest` | Original and final 40-character lowercase hex digests |
+   | `net0` | `absent` for removal or the URL-encoded value of `virtio=02:00:00:00:01:01,bridge=br-test,firewall=1` with the actual MAC and bridge |
+
+3. Review `plan -refresh-only` and a fresh interactive `apply -refresh-only`.
+   Only the network binding and computed MAC addresses should change.
+   This mode blocks SDKv2 VM writes and keeps the original guard. It has
+   no authority over other resources.
+4. Unset the variable. Verify the saved state and live configuration
+   independently again. Only then retire this VM's matching network guard.
+   Require empty refresh-only and normal plans. Never replay the old plan.
 
 ## Strict shutdown
 

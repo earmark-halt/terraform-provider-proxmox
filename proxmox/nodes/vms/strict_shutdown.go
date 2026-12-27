@@ -56,8 +56,19 @@ func (c *Client) StrictMediaUpdate(ctx context.Context, body *UpdateRequestBody,
 // StrictMediaUpdateAfter verifies the original qmconfig worker and returns
 // its UPID. A separate boot correction cannot reuse the first response.
 func (c *Client) StrictMediaUpdateAfter(ctx context.Context, body *UpdateRequestBody, subject, previousUPID string) (string, error) {
+	return c.strictConfigUpdate(ctx, body, subject, previousUPID)
+}
+
+// StrictNetworkUpdate sends the one network change and verifies the original
+// qmconfig worker using the same dispatch contract as guarded media changes.
+func (c *Client) StrictNetworkUpdate(ctx context.Context, body *UpdateRequestBody, subject string) error {
+	_, err := c.strictConfigUpdate(ctx, body, subject, "")
+	return err
+}
+
+func (c *Client) strictConfigUpdate(ctx context.Context, body *UpdateRequestBody, subject, previousUPID string) (string, error) {
 	if !validWorkerSubject(subject) {
-		return "", errors.New("CD-ROM update requires a known task subject")
+		return "", errors.New("config update requires a known task subject")
 	}
 
 	// Omit background_delay. Even a successful fast worker can otherwise
@@ -73,7 +84,7 @@ func (c *Client) StrictMediaUpdateAfter(ctx context.Context, body *UpdateRequest
 		var response UpdateAsyncResponseBody
 		if json.Unmarshal([]byte(ack), &response) != nil || response.Data == nil || *response.Data == "" ||
 			string(ack) != `{"data":`+strconv.Quote(*response.Data)+`}` {
-			return errors.New("ambiguous response to CD-ROM update")
+			return errors.New("ambiguous response to config update")
 		}
 
 		id = response.Data
