@@ -800,7 +800,8 @@ For attachment, replace `network_device = []` with one block. The bridge
 and MAC below are examples. Choose an existing isolated bridge and an
 unused unicast MAC. Verify isolation and effective firewall policy
 independently. The provider checks the configured bridge and firewall
-flag. It cannot prove the bridge topology or connectivity.
+flag. It cannot prove the bridge topology or connectivity. Leave
+`PROXMOX_VE_DIRECT_NET0` unset for the following profile.
 
 ```hcl
 network_device {
@@ -829,6 +830,65 @@ request. The digest is a configuration precondition. External power
 actions can race the last status read. Check for empty refresh-only and
 ordinary plans before a separate power operation.
 
+### Direct net0 with external isolation
+
+Use this exception only for one independently isolated port on a
+dedicated, existing Linux bridge. Keep the strict settings above and
+start with a stopped VM and `network_device = []`. Verify isolation
+**before** attachment and maintain it through removal. Check bridge
+membership, host isolation, absence of uplinks and routing, and the
+external and guest filtering policies separately. The provider cannot
+verify or enforce these conditions. It does not configure host networking,
+firewall rules or other guests. If isolation is unverified, stop.
+
+Specify the boolean explicitly. An omitted or null `firewall` cannot
+authorize a direct attachment, even though the ordinary SDK schema
+defaults it to false.
+
+```hcl
+network_device {
+  model       = "virtio"
+  bridge      = "br-test"
+  mac_address = "02:00:00:00:01:01"
+  firewall    = false
+}
+```
+
+Use an isolated root with just the intended VM and a single writer.
+Review a fresh plan. The only requested change must be the attachment
+or removal of this exact device. Supply `PROXMOX_VE_DIRECT_NET0` to the
+apply process after the independent checks. The operator supplies this assertion.
+The provider checks that it matches the requested change. Use a URL-encoded query with each of these eight
+fields exactly once and no extra fields.
+
+| Field | Value |
+| --- | --- |
+| `node`, `vmid`, `vmgenid` | Original node, decimal VM ID and VM generation |
+| `digest` | Independently observed pre-update configuration digest, 40 lowercase hexadecimal characters |
+| `bridge`, `mac` | Exact bridge name and unicast MAC of the one virtio port on `net0` |
+| `action` | `attach` for an empty inventory or `detach` for removal of this exact direct interface |
+| `isolation` | `verified` after the external isolation checks |
+
+Synthetic example for attachment only, shown on one line.
+
+```text
+node=node&vmid=101&vmgenid=11111111-1111-4111-8111-111111111111&digest=0000000000000000000000000000000000000001&bridge=br-test&mac=02%3A00%3A00%3A00%3A01%3A01&action=attach&isolation=verified
+```
+
+While this variable is set, the provider refuses other SDKv2 VM writes.
+Leave it unset for `firewall = true` and for normal operations. It does
+not constrain other resource types. Use a new assertion for removal,
+including the then-current digest and `action=detach`. Change the HCL back
+to `network_device = []`. Never change the firewall flag, bridge or MAC
+in place. Unset the variable after use.
+
+Both configuration views and the pending inventory must agree. A direct
+device must report exactly one explicit `firewall=0` with the expected
+model, MAC and bridge. An absent, malformed, conflicting or repeated
+flag is refused. A platform that drops the explicit zero is outside this
+profile. Keep the original guard if the result is uncertain.
+
+
 ### Recover a completed network change
 
 On any uncertainty stop automation. Keep the original state, plan,
@@ -844,6 +904,11 @@ or original digest remains uncertain, stop. This procedure cannot resolve
 a failed or unapplied change, a different device, extra pending changes
 or an unexpected boot order.
 
+For a direct port, recheck isolation and supply the original
+`PROXMOX_VE_DIRECT_NET0` assertion during recovery, including the original
+action and pre-update digest. Supply the separate recovery query below.
+For a firewalled port, leave the direct-port assertion unset.
+
 1. Keep the original strict binding and desired HCL. Use an isolated root
    containing just this VM. Verify the same generation, UUID, volumes,
    stopped power, disk-only boot, exact intended result and no pending
@@ -856,13 +921,13 @@ or an unexpected boot order.
    | `node`, `vmid`, `vmgenid` | Original node, numeric VM ID and generation |
    | `pid` | `0` |
    | `before`, `digest` | Original and final 40-character lowercase hex digests |
-   | `net0` | `absent` for removal or the URL-encoded value of `virtio=02:00:00:00:01:01,bridge=br-test,firewall=1` with the actual MAC and bridge |
+   | `net0` | `absent` for removal or the URL-encoded value of `virtio=02:00:00:00:01:01,bridge=br-test,firewall=1` with the actual MAC and bridge. For a direct attachment use `firewall=0` in that value. |
 
 3. Review `plan -refresh-only` and a fresh interactive `apply -refresh-only`.
    Only the network binding and computed MAC addresses should change.
    This mode blocks SDKv2 VM writes and keeps the original guard. It has
    no authority over other resources.
-4. Unset the variable. Verify the saved state and live configuration
+4. Unset both network variables. Verify the saved state and live configuration
    independently again. Only then retire this VM's matching network guard.
    Require empty refresh-only and normal plans. Never replay the old plan.
 

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
 	"github.com/bpg/terraform-provider-proxmox/proxmoxtf"
 	"github.com/bpg/terraform-provider-proxmox/proxmoxtf/resource/vm/network"
 )
@@ -39,10 +41,10 @@ const (
 type strictNetworkAPI struct {
 	api.Client
 
-	t             *testing.T
-	remove        bool
-	fault         string
-	writes, polls int
+	t              *testing.T
+	remove, direct bool
+	fault          string
+	writes, polls  int
 }
 
 func (*strictNetworkAPI) TaskSubject() string { return "fixture@local!test" }
@@ -52,9 +54,26 @@ func (a *strictNetworkAPI) DoRequest(_ context.Context, method, path string, bod
 	t.Helper()
 	const base = "nodes/node/qemu/101/"
 
+	card, fw := testNetCard, "1"
+	if a.direct {
+		card = strings.Replace(testNetCard, "firewall=1", "firewall=0", 1)
+		fw = "0"
+	}
+
 	cfg := map[string]any{"digest": testNetBefore, "vmgenid": "generation", "boot": "order=scsi0", "scsi0": "local-lvm:vm-101-disk-0,size=8G"}
 	if a.remove == (a.writes == 0) {
-		cfg["net0"] = testNetCard
+		cfg["net0"] = card
+
+		switch a.fault {
+		case "implicit":
+			cfg["net0"] = strings.Split(card, ",firewall=")[0]
+		case "duplicate":
+			cfg["net0"] = card + ",firewall=0"
+		case "invalid":
+			cfg["net0"] = strings.Replace(card, "firewall=0", "firewall=false", 1)
+		case "flipped":
+			cfg["net0"] = testNetCard
+		}
 	}
 
 	if a.writes > 0 {
@@ -66,19 +85,19 @@ func (a *strictNetworkAPI) DoRequest(_ context.Context, method, path string, bod
 		case "disk":
 			cfg["scsi0"] = "local-lvm:vm-101-disk-2,size=8G"
 		case "other":
-			cfg["net1"] = testNetCard
+			cfg["net1"] = card
 		}
 	}
 
 	switch a.fault {
 	case "foreign":
-		cfg["net0"] = strings.Replace(testNetCard, "br-test", "other", 1)
+		cfg["net0"] = strings.Replace(card, "br-test", "other", 1)
 	case "second":
-		cfg["net1"] = testNetCard
+		cfg["net1"] = card
 	case "tag":
-		cfg["net0"] = testNetCard + ",tag=2"
+		cfg["net0"] = card + ",tag=2"
 	case "ambiguous":
-		cfg["net0"] = testNetCard + ",bridge=br-test"
+		cfg["net0"] = card + ",bridge=br-test"
 	case "generation":
 		cfg["vmgenid"] = "other"
 	}
@@ -127,7 +146,7 @@ func (a *strictNetworkAPI) DoRequest(_ context.Context, method, path string, bod
 		if a.remove {
 			want.Set("delete", "net0")
 		} else {
-			want.Set("net0", "model=virtio,bridge=br-test,firewall=1,macaddr="+testNetMAC)
+			want.Set("net0", "model=virtio,bridge=br-test,firewall="+fw+",macaddr="+testNetMAC)
 		}
 
 		require.Equal(t, want, got)
@@ -166,7 +185,7 @@ func (a *strictNetworkAPI) DoRequest(_ context.Context, method, path string, bod
 	return nil
 }
 
-func netBindingFixture(t *testing.T, remove, plan bool) *schema.ResourceData {
+func netBindingFixture(t *testing.T, remove, plan bool, firewall cty.Value) *schema.ResourceData {
 	t.Helper()
 
 	attrs := map[string]string{
@@ -174,7 +193,7 @@ func netBindingFixture(t *testing.T, remove, plan bool) *schema.ResourceData {
 		mkRebootAfterUpdate: "false", mkRebootAfterCreation: "false", mkStopOnDestroy: "false",
 		"boot_order.#": "1", "boot_order.0": "scsi0", "cdrom.#": "0", "network_device.#": "0",
 	}
-	block := cty.ObjectVal(map[string]cty.Value{"bridge": cty.StringVal("br-test"), "mac_address": cty.StringVal(testNetMAC), "firewall": cty.True})
+	block := cty.ObjectVal(map[string]cty.Value{"bridge": cty.StringVal("br-test"), "mac_address": cty.StringVal(testNetMAC), "firewall": firewall})
 	raw := cty.ListVal([]cty.Value{block})
 	diff := &terraform.InstanceDiff{Attributes: map[string]*terraform.ResourceAttrDiff{"network_device.#": {Old: "0", New: "1"}}}
 
@@ -185,7 +204,7 @@ func netBindingFixture(t *testing.T, remove, plan bool) *schema.ResourceData {
 	}
 
 	for field, value := range map[string]string{
-		"model": "virtio", "bridge": "br-test", "mac_address": testNetMAC, "firewall": "true", "enabled": "true",
+		"model": "virtio", "bridge": "br-test", "mac_address": testNetMAC, "firewall": strconv.FormatBool(firewall.RawEquals(cty.True)), "enabled": "true",
 		"queues": "0", "mtu": "0", "rate_limit": "0", "vlan_id": "0",
 	} {
 		name := "network_device.0." + field
@@ -220,7 +239,7 @@ func TestStrictNetworkUpdate(t *testing.T) {
 				a := &strictNetworkAPI{t: t, remove: remove, fault: fault}
 				cfg, err := proxmoxtf.NewProviderConfiguration(a, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
 				require.NoError(t, err)
-				d := netBindingFixture(t, remove, true)
+				d := netBindingFixture(t, remove, true, cty.True)
 				diags := vmUpdate(t.Context(), d, cfg)
 				require.Equal(t, fault != "ok", diags.HasError(), "%v", diags)
 
@@ -236,7 +255,7 @@ func TestStrictNetworkUpdate(t *testing.T) {
 					require.Equal(t, 1, a.writes)
 					require.FileExists(t, networkFence(101))
 					t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
-					require.True(t, vmUpdate(t.Context(), netBindingFixture(t, remove, true), cfg).HasError())
+					require.True(t, vmUpdate(t.Context(), netBindingFixture(t, remove, true, cty.True), cfg).HasError())
 					require.Equal(t, 1, a.writes)
 				}
 
@@ -259,7 +278,7 @@ func TestStrictNetworkUpdate(t *testing.T) {
 
 				for _, bad := range []string{"disk", "boot", "other", "pending", "running", "ok"} {
 					a.fault = bad
-					prior := netBindingFixture(t, remove, false)
+					prior := netBindingFixture(t, remove, false, cty.True)
 					read := vmRead(t.Context(), prior, cfg)
 					require.Equal(t, bad != "ok", read.HasError(), "%s: %v", bad, read)
 					require.Equal(t, remove == (bad == "ok"), len(prior.Get(network.MkNetworkDevice).([]any)) == 0)
@@ -274,4 +293,119 @@ func TestStrictNetworkUpdate(t *testing.T) {
 			})
 		}
 	}
+}
+
+func directAssertion(remove bool) string {
+	action := "attach"
+	if remove {
+		action = "detach"
+	}
+
+	return url.Values{
+		"node": {"node"}, "vmid": {"101"}, "vmgenid": {"generation"}, "bridge": {"br-test"},
+		"mac": {testNetMAC}, "digest": {testNetBefore}, "action": {action}, "isolation": {"verified"},
+	}.Encode()
+}
+
+func TestStrictNetworkDirect(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		for _, fault := range []string{"ok", "null", "lost", "token", "boot", "implicit", "duplicate", "invalid", "flipped", "wrong-action", "no-choice"} {
+			if remove && fault == "no-choice" {
+				continue
+			}
+
+			t.Run(fmt.Sprintf("remove=%t/%s", remove, fault), func(t *testing.T) {
+				t.Setenv(shutdownDir, privateGuardDir(t))
+				t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+				t.Setenv(directNet0Env, directAssertion(remove))
+				a := &strictNetworkAPI{t: t, remove: remove, direct: true, fault: fault}
+				cfg, err := proxmoxtf.NewProviderConfiguration(a, strictFakeSSH{}, "", cluster.IDGeneratorConfig{})
+				require.NoError(t, err)
+
+				choice := cty.False
+				if fault == "no-choice" {
+					choice = cty.NullVal(cty.Bool)
+				}
+
+				if fault == "wrong-action" {
+					t.Setenv(directNet0Env, directAssertion(!remove))
+				}
+
+				d := netBindingFixture(t, remove, true, choice)
+				result := vmUpdate(t.Context(), d, cfg)
+				require.Equal(t, fault != "ok", result.HasError(), "%v", result)
+
+				switch {
+				case fault == "ok":
+					require.Equal(t, 1, a.writes)
+					require.Equal(t, 1, a.polls)
+					require.NoFileExists(t, networkFence(101))
+				case fault == "wrong-action" || fault == "no-choice" || remove && (fault == "implicit" || fault == "duplicate" || fault == "invalid" || fault == "flipped"):
+					require.Zero(t, a.writes)
+					require.NoFileExists(t, networkFence(101))
+				default:
+					require.Equal(t, 1, a.writes)
+					require.FileExists(t, networkFence(101))
+					t.Setenv("PROXMOX_VE_TASK_DIR", privateGuardDir(t))
+					require.True(t, vmUpdate(t.Context(), netBindingFixture(t, remove, true, cty.False), cfg).HasError())
+					require.Equal(t, 1, a.writes)
+				}
+
+				if fault == "lost" {
+					checkDirectRecovery(t, remove, a, cfg)
+				}
+			})
+		}
+	}
+}
+
+func checkDirectRecovery(t *testing.T, remove bool, a *strictNetworkAPI, cfg any) {
+	t.Helper()
+
+	target := strings.Replace(testNetCard, "firewall=1", "firewall=0", 1)
+	if remove {
+		target = "absent"
+	}
+
+	evidence := url.Values{"node": {"node"}, "vmid": {"101"}, "vmgenid": {"generation"}, "pid": {"0"}, "before": {testNetBefore}, "digest": {testNetAfter}, "net0": {target}}
+	t.Setenv(networkRecoveryEnv, evidence.Encode())
+
+	original, err := os.ReadFile(networkFence(101))
+	require.NoError(t, err)
+
+	for _, pin := range []string{"", directAssertion(!remove), directAssertion(remove)} {
+		t.Setenv(directNet0Env, pin)
+		d := netBindingFixture(t, remove, false, cty.False)
+		result := vmRead(t.Context(), d, cfg)
+		require.Equal(t, pin != directAssertion(remove), result.HasError(), "%v", result)
+
+		kept, err := os.ReadFile(networkFence(101))
+		require.NoError(t, err)
+		require.Equal(t, original, kept)
+		require.Equal(t, 1, a.writes)
+		require.Zero(t, a.polls)
+	}
+}
+
+func TestStrictNetworkDirectScope(t *testing.T) {
+	t.Setenv(directNet0Env, directAssertion(false))
+	d := netBindingFixture(t, false, false, cty.False)
+	require.True(t, vmCreate(t.Context(), d, nil).HasError())
+	require.True(t, vmDelete(t.Context(), d, nil).HasError())
+	require.True(t, vmUpdate(t.Context(), d, nil).HasError())
+
+	vm := &vms.Client{NodeName: "node", VMID: 101}
+	nic := strictNIC{Bridge: "br-test", MAC: testNetMAC}
+	require.NoError(t, authorizeNetworkChange(vm, "generation", testNetBefore, strictNIC{}, nic))
+
+	for _, key := range []string{"node", "vmid", "vmgenid", "bridge", "mac", "digest", "action", "isolation", "extra"} {
+		pin, err := url.ParseQuery(directAssertion(false))
+		require.NoError(t, err)
+		pin.Set(key, "other")
+		t.Setenv(directNet0Env, pin.Encode())
+		require.Error(t, authorizeNetworkChange(vm, "generation", testNetBefore, strictNIC{}, nic))
+	}
+
+	t.Setenv(directNet0Env, directAssertion(false)+"&vmid=101")
+	require.Error(t, authorizeNetworkChange(vm, "generation", testNetBefore, strictNIC{}, nic))
 }

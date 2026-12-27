@@ -15,10 +15,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -29,12 +31,23 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/proxmoxtf/resource/vm/network"
 )
 
+const directNet0Env = "PROXMOX_VE_DIRECT_NET0"
+
 var bridgeName = regexp.MustCompile("^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$")
 
 // An empty value means the entire network inventory is empty.
 type strictNIC struct {
-	Bridge string
-	MAC    string
+	Bridge   string
+	MAC      string
+	Firewall bool
+}
+
+func (n strictNIC) firewallOption() string {
+	if n.Firewall {
+		return "firewall=1"
+	}
+
+	return "firewall=0"
 }
 
 func (n strictNIC) value() string {
@@ -42,11 +55,13 @@ func (n strictNIC) value() string {
 		return "absent"
 	}
 
-	return "virtio=" + n.MAC + ",bridge=" + n.Bridge + ",firewall=1"
+	return "virtio=" + n.MAC + ",bridge=" + n.Bridge + "," + n.firewallOption()
 }
 
 func (n strictNIC) device() vms.CustomNetworkDevice {
-	return vms.CustomNetworkDevice{Enabled: true, Model: "virtio", MACAddress: &n.MAC, Bridge: &n.Bridge, Firewall: types.CustomBool(true).Pointer()}
+	return vms.CustomNetworkDevice{
+		Enabled: true, Model: "virtio", MACAddress: &n.MAC, Bridge: &n.Bridge, Firewall: types.CustomBool(n.Firewall).Pointer(),
+	}
 }
 
 func networkBinding(blocks []any) (strictNIC, bool) {
@@ -59,8 +74,13 @@ func networkBinding(blocks []any) (strictNIC, bool) {
 	}
 
 	block, ok := blocks[0].(map[string]any)
-	if !ok || block["model"] != "virtio" || block["enabled"] != true || block["firewall"] != true || block["disconnected"] == true ||
+	if !ok || block["model"] != "virtio" || block["enabled"] != true || block["disconnected"] == true ||
 		block["mtu"] != 0 || block["queues"] != 0 || block["rate_limit"] != float64(0) || block["trunks"] != "" || block["vlan_id"] != 0 {
+		return strictNIC{}, false
+	}
+
+	firewall, ok := block["firewall"].(bool)
+	if !ok {
 		return strictNIC{}, false
 	}
 
@@ -73,7 +93,7 @@ func networkBinding(blocks []any) (strictNIC, bool) {
 		return strictNIC{}, false
 	}
 
-	return strictNIC{Bridge: bridge, MAC: mac}, true
+	return strictNIC{Bridge: bridge, MAC: mac, Firewall: firewall}, true
 }
 
 // A default bridge or computed MAC is not permission to attach a NIC.
@@ -105,7 +125,43 @@ func explicitNetwork(d *schema.ResourceData, target strictNIC) bool {
 	bridge, mac, firewall := block.GetAttr("bridge"), block.GetAttr("mac_address"), block.GetAttr("firewall")
 
 	return bridge.IsKnown() && !bridge.IsNull() && bridge.AsString() == target.Bridge &&
-		mac.IsKnown() && !mac.IsNull() && mac.AsString() == target.MAC && firewall.IsKnown() && !firewall.IsNull() && firewall.True()
+		mac.IsKnown() && !mac.IsNull() && mac.AsString() == target.MAC && firewall.IsKnown() && !firewall.IsNull() && firewall.True() == target.Firewall
+}
+
+func directNet0Requested() bool {
+	_, set := os.LookupEnv(directNet0Env)
+	return set
+}
+
+// The caller must verify external isolation before this operation. This
+// assertion grants access to a single transition, never to a whole bridge.
+// Recovery checks the original assertion against the pre-write digest.
+func authorizeNetworkChange(vm *vms.Client, generation, digest string, before, after strictNIC) error {
+	nic, action := after, "attach"
+	if after == (strictNIC{}) {
+		nic, action = before, "detach"
+	}
+
+	raw, set := os.LookupEnv(directNet0Env)
+	if nic.Firewall {
+		if set {
+			return errors.New("unset PROXMOX_VE_DIRECT_NET0 for a firewalled interface")
+		}
+
+		return nil
+	}
+
+	expected := url.Values{
+		"node": {vm.NodeName}, "vmid": {strconv.Itoa(vm.VMID)}, "vmgenid": {generation},
+		"bridge": {nic.Bridge}, "mac": {nic.MAC}, "action": {action}, "digest": {digest}, "isolation": {"verified"},
+	}
+
+	pin, err := url.ParseQuery(raw)
+	if err != nil || !reflect.DeepEqual(pin, expected) {
+		return errors.New("direct net0 requires verified isolation and exact PROXMOX_VE_DIRECT_NET0 for this VM, port, action and digest")
+	}
+
+	return nil
 }
 
 func strictNetworkChange(d *schema.ResourceData) bool {
@@ -122,9 +178,20 @@ func guardNetworkBinding(d *schema.ResourceData) bool {
 	return ok
 }
 
-func networkMatchesBinding(d *schema.ResourceData, cfg *vms.GetResponseData) bool {
+func verifyNetworkBinding(ctx context.Context, vm *vms.Client, d *schema.ResourceData, cfg *vms.GetResponseData) error {
 	n, ok := networkBinding(d.Get(network.MkNetworkDevice).([]any))
-	return ok && n.presentIn(cfg)
+	if !ok || !n.presentIn(cfg) {
+		return errors.New("network devices changed outside the provider. Verify the original network binding")
+	}
+
+	// The generic decoder treats any value other than "1" as false.
+	// A direct interface must still have exactly one explicit zero.
+	if n != (strictNIC{}) && !n.Firewall {
+		_, err := readNetworkViews(ctx, vm, cfg, d.Get(mkGenerationID).(string), n)
+		return err
+	}
+
+	return nil
 }
 
 func (n strictNIC) presentIn(cfg *vms.GetResponseData) bool {
@@ -155,7 +222,7 @@ func (n strictNIC) matches(raw any) bool {
 	fields := strings.Split(value, ",")
 	slices.Sort(fields)
 
-	expected := []string{"bridge=" + n.Bridge, "firewall=1", "virtio=" + n.MAC}
+	expected := []string{"bridge=" + n.Bridge, n.firewallOption(), "virtio=" + n.MAC}
 
 	return slices.Equal(fields, expected) || slices.Equal(fields, []string{expected[0], expected[1], "macaddr=" + n.MAC, "model=virtio"})
 }
@@ -228,6 +295,54 @@ func verifyNetworkRows(rows []vms.PendingConfigItem, current map[string]any) err
 	return nil
 }
 
+func readNetworkViews(ctx context.Context, vm *vms.Client, cfg *vms.GetResponseData, generation string, n strictNIC) (networkConfig, error) {
+	if cfg.Digest == nil || !mediaConfigDigest.MatchString(*cfg.Digest) || generation == "" {
+		return nil, errors.New("missing network configuration identity")
+	}
+
+	var current, effective struct {
+		Data networkConfig `json:"data"`
+	}
+	if err := vm.DoRequest(ctx, http.MethodGet, vm.ExpandPath("config?current=1"), nil, &current); err != nil {
+		return nil, err
+	}
+
+	c := current.Data
+	if c["boot"] != "order=scsi0" || c["scsi0"] == nil || c["vmgenid"] != generation || c["digest"] != *cfg.Digest {
+		return nil, errors.New("active VM generation, boot or digest changed")
+	}
+
+	_, hasNIC := c["net0"]
+	if hasNIC != (n != (strictNIC{})) || hasNIC && !n.matches(c["net0"]) {
+		return nil, errors.New("unexpected net0 binding")
+	}
+
+	for k := range c {
+		if strings.HasPrefix(k, "net") && k != "net0" || k == "args" || strings.HasPrefix(k, "hostpci") {
+			return nil, errors.New("unexpected network device or unverified passthrough configuration")
+		}
+	}
+
+	rows, err := vm.GetVMPendingConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = verifyNetworkRows(rows, c); err != nil {
+		return nil, err
+	}
+
+	if err := vm.DoRequest(ctx, http.MethodGet, vm.ExpandPath("config"), nil, &effective); err != nil {
+		return nil, err
+	}
+
+	if !reflect.DeepEqual(c, effective.Data) {
+		return nil, errors.New("active and effective VM configurations differ")
+	}
+
+	return c, nil
+}
+
 // Read all fields, including devices the SDK does not model. A digest
 // protects the config write, but cannot lock guest power or external writers.
 func readNetworkSnapshot(ctx context.Context, vm *vms.Client, d *schema.ResourceData,
@@ -256,44 +371,9 @@ func readNetworkSnapshot(ctx context.Context, vm *vms.Client, d *schema.Resource
 		return snap, errors.New("strict network changes require a stopped, unlocked VM without HA")
 	}
 
-	var current, effective struct {
-		Data networkConfig `json:"data"`
-	}
-	if err = vm.DoRequest(ctx, http.MethodGet, vm.ExpandPath("config?current=1"), nil, &current); err != nil {
-		return snap, err
-	}
-
-	c := current.Data
-	if c["boot"] != "order=scsi0" || c["scsi0"] == nil || c["vmgenid"] != generation || c["digest"] != *cfg.Digest {
-		return snap, errors.New("active VM generation, boot or digest changed")
-	}
-
-	_, hasNIC := c["net0"]
-	if hasNIC != (n != (strictNIC{})) || hasNIC && !n.matches(c["net0"]) {
-		return snap, errors.New("unexpected net0 binding")
-	}
-
-	for k := range c {
-		if strings.HasPrefix(k, "net") && k != "net0" || k == "args" || strings.HasPrefix(k, "hostpci") {
-			return snap, errors.New("unexpected network device or unverified passthrough configuration")
-		}
-	}
-
-	rows, err := vm.GetVMPendingConfig(ctx)
+	c, err := readNetworkViews(ctx, vm, cfg, generation, n)
 	if err != nil {
 		return snap, err
-	}
-
-	if err = verifyNetworkRows(rows, c); err != nil {
-		return snap, err
-	}
-
-	if err = vm.DoRequest(ctx, http.MethodGet, vm.ExpandPath("config"), nil, &effective); err != nil {
-		return snap, err
-	}
-
-	if !reflect.DeepEqual(c, effective.Data) {
-		return snap, errors.New("active and effective VM configurations differ")
 	}
 
 	last, err := vm.GetVMStatus(ctx)
@@ -320,11 +400,15 @@ func updateStrictNetwork(ctx context.Context, d *schema.ResourceData, vm *vms.Cl
 	if !ok || !valid || (before == (strictNIC{})) == (after == (strictNIC{})) || !networkPolicy(d) || !explicitDiskBoot(d) ||
 		!explicitNetwork(d, after) || !onlyChanged(d, network.MkNetworkDevice) || subject == "" {
 		return diag.Errorf("Strict network changes require a separate stopped VM update between an explicit empty list and " +
-			"one firewalled virtio net0 with explicit bridge and unicast MAC, disk-only boot, no CD-ROM and no automatic reboot")
+			"one virtio net0 with explicit firewall, bridge and unicast MAC, disk-only boot, no CD-ROM and no automatic reboot")
 	}
 
 	pre, err := readNetworkSnapshot(ctx, vm, d, cfg, before)
 	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if err = authorizeNetworkChange(vm, d.Get(mkGenerationID).(string), pre.digest, before, after); err != nil {
 		return diag.FromErr(err)
 	}
 

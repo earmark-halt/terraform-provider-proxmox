@@ -2006,6 +2006,10 @@ func configuredKVM(raw cty.Value) *types.CustomBool {
 }
 
 func vmCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if directNet0Requested() {
+		return diag.Errorf("PROXMOX_VE_DIRECT_NET0 only permits a separate strict network update")
+	}
+
 	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
 		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
 	}
@@ -4527,8 +4531,10 @@ func vmRead(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics
 	}
 
 	// A refresh must not turn a foreign NIC into authorization to remove it.
-	if guardNetworkBinding(d) && !networkMatchesBinding(d, vmConfig) {
-		return diag.Errorf("Network devices changed outside the provider. Verify the original network binding")
+	if guardNetworkBinding(d) {
+		if err := verifyNetworkBinding(api.WithoutReadRetries(ctx), vmAPI, d, vmConfig); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	// Refresh must not silently adopt a first boot performed by another actor.
@@ -6393,6 +6399,11 @@ func vmAppendRemovedIPConfigDeletes(
 }
 
 func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if directNet0Requested() && !strictNetworkChange(d) {
+		d.Partial(true)
+		return diag.Errorf("PROXMOX_VE_DIRECT_NET0 only permits a separate strict network update")
+	}
+
 	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
 		d.Partial(true)
 		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
@@ -7891,6 +7902,10 @@ func vmRefreshPendingDiskConfig(
 }
 
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	if directNet0Requested() {
+		return diag.Errorf("PROXMOX_VE_DIRECT_NET0 only permits a separate strict network update")
+	}
+
 	if mediaRecoveryEnabled() || networkRecoveryEnabled() {
 		return diag.Errorf("SDKv2 VM writes are disabled during recovery")
 	}

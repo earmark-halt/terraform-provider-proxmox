@@ -120,11 +120,15 @@ func recoverNetwork(ctx context.Context, d *schema.ResourceData, client proxmox.
 
 	if before == (strictNIC{}) {
 		device := cfg.NetworkDevices["net0"]
-		if device == nil || device.Bridge == nil || device.MACAddress == nil {
+		if device == nil || device.Bridge == nil || device.MACAddress == nil || device.Firewall == nil {
 			return diag.Errorf("Missing target net0 during recovery")
 		}
 
-		after = strictNIC{Bridge: *device.Bridge, MAC: *device.MACAddress}
+		after = strictNIC{Bridge: *device.Bridge, MAC: *device.MACAddress, Firewall: bool(*device.Firewall)}
+	}
+
+	if err = authorizeNetworkChange(vm, pin.Get("vmgenid"), priorDigest, before, after); err != nil {
+		return diag.FromErr(err)
 	}
 
 	snap, err := readNetworkSnapshot(ctx, vm, d, cfg, after)
